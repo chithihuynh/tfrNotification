@@ -11,7 +11,7 @@ func setEnv(t *testing.T, kv map[string]string) {
 	all := []string{
 		"TELEGRAM_BOT_TOKEN", "TELEGRAM_CHANNEL_ID", "TEMPORAL_HOSTPORT",
 		"TEMPORAL_NAMESPACE", "TEMPORAL_TASK_QUEUE", "POLL_INTERVAL",
-		"FILTER_MODE", "REGION_GEOJSON_PATH", "REGION_BUFFER_NM",
+		"FILTER_MODE", "REGION_GEOJSON_PATH", "REGION_BUFFER_NM", "REGION_LABEL",
 		"DRY_RUN", "LOG_LEVEL",
 	}
 	for _, k := range all {
@@ -160,6 +160,40 @@ func TestRegionBufferValidation(t *testing.T) {
 	setEnv(t, map[string]string{"DRY_RUN": "true", "REGION_BUFFER_NM": "abc"})
 	if _, _, err := Load(); err == nil {
 		t.Error("want an error for an unparseable buffer")
+	}
+}
+
+// The headline label must describe what the filter actually selects. state mode
+// admits TFRs from anywhere in Colorado, so it must not claim "Front Range".
+func TestRegionLabelFollowsFilterMode(t *testing.T) {
+	setEnv(t, map[string]string{"DRY_RUN": "true", "FILTER_MODE": "front_range"})
+	cfg, _, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RegionLabel != "Front Range" {
+		t.Errorf("front_range label = %q, want %q", cfg.RegionLabel, "Front Range")
+	}
+
+	setEnv(t, map[string]string{"DRY_RUN": "true", "FILTER_MODE": "state"})
+	cfg, _, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RegionLabel != "Colorado" {
+		t.Errorf("state label = %q, want %q", cfg.RegionLabel, "Colorado")
+	}
+
+	// An explicit override wins over both defaults.
+	setEnv(t, map[string]string{
+		"DRY_RUN": "true", "FILTER_MODE": "state", "REGION_LABEL": "Northern Colorado",
+	})
+	cfg, _, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RegionLabel != "Northern Colorado" {
+		t.Errorf("label = %q, want the REGION_LABEL override", cfg.RegionLabel)
 	}
 }
 

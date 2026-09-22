@@ -33,8 +33,19 @@ make dry-run                       # run the worker in DRY_RUN mode
 runs the real geometry filter, and logs the messages it *would* have sent. That
 is the fastest way to see whether your region polygon is doing what you want.
 
-To post for real, set up Telegram (below), copy `env.example` to `.env`, fill it
-in, and run `make run-worker`.
+To post for real, set up Telegram (below), then:
+
+```bash
+cp env.example .env
+# fill in TELEGRAM_BOT_TOKEN and TELEGRAM_CHANNEL_ID
+make env-check      # confirms .env is being picked up, without printing the token
+make run-worker
+```
+
+The Makefile loads `.env` itself. `go run` does not read `.env` on its own, and
+docker-compose's `env_file` only applies inside the container. Variables already
+set in your shell take precedence, so `FILTER_MODE=state make dry-run` still
+overrides the file.
 
 ---
 
@@ -86,6 +97,7 @@ All configuration is environment variables. See `env.example`.
 | `FILTER_MODE` | `front_range` | `front_range` (geometry) or `state` (state == CO). |
 | `REGION_GEOJSON_PATH` | `configs/front_range.geojson` | The region polygon. |
 | `REGION_BUFFER_NM` | `0` | Include TFRs within N NM of the region. |
+| `REGION_LABEL` | by mode | Headline area name. Defaults to `Front Range` in `front_range` mode, `Colorado` in `state` mode. |
 | `DRY_RUN` | `false` | Log messages instead of posting them. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. |
 

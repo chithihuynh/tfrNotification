@@ -55,6 +55,9 @@ func run() error {
 		return err
 	}
 
+	// Headline label must match what the active filter selects.
+	telegram.SetRegionLabel(cfg.RegionLabel)
+
 	// Region is required for front_range mode and merely unused in state mode.
 	var region *geo.Region
 	if cfg.FilterMode == config.FilterFrontRange {

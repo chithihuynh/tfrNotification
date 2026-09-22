@@ -337,6 +337,9 @@ func TestAltitudeString(t *testing.T) {
 		want string
 	}{
 		{Altitude{Value: 0, Ref: RefAGL}, "surface"},
+		// Live documents code a ground-level floor as ALT 0 as well as HEI 0.
+		// Both mean the surface; "0 ft MSL" is not how anyone reads it.
+		{Altitude{Value: 0, Ref: RefMSL}, "surface"},
 		{Altitude{Value: 3000, Ref: RefAGL}, "3,000 ft AGL"},
 		{Altitude{Value: 12000, Ref: RefMSL}, "12,000 ft MSL"},
 		{Altitude{Value: 180, Ref: RefFL}, "FL180"},

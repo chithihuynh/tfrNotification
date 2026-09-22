@@ -37,6 +37,11 @@ type Config struct {
 	FilterMode        FilterMode
 	RegionGeoJSONPath string
 	RegionBufferNM    float64
+	// RegionLabel is the area name shown in message headlines, e.g.
+	// "New TFR — Front Range". It must describe what the filter actually
+	// selects: state mode admits TFRs from anywhere in Colorado, so claiming
+	// "Front Range" there would misdescribe where the restriction is.
+	RegionLabel string
 
 	DryRun   bool
 	LogLevel string
@@ -86,6 +91,13 @@ func Load() (*Config, []string, error) {
 	if c.RegionBufferNM < 0 {
 		return nil, warnings, fmt.Errorf("REGION_BUFFER_NM must be >= 0, got %v", c.RegionBufferNM)
 	}
+
+	// Default the headline label to whatever the active filter actually covers.
+	defaultLabel := "Front Range"
+	if c.FilterMode == FilterState {
+		defaultLabel = "Colorado"
+	}
+	c.RegionLabel = envOr("REGION_LABEL", defaultLabel)
 
 	return c, warnings, nil
 }

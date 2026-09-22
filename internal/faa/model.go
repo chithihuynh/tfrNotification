@@ -62,8 +62,13 @@ type Altitude struct {
 	Unlimited bool `json:"unlimited"`
 }
 
-// IsSurface reports whether this is a surface (0 ft AGL) limit.
-func (a Altitude) IsSurface() bool { return a.Value == 0 && a.Ref == RefAGL }
+// IsSurface reports whether this is a surface limit.
+//
+// A zero value means the surface whichever reference it is paired with: live
+// documents code a ground-level floor as both HEI 0 (0 ft AGL) and ALT 0
+// (0 ft MSL), and a pilot reads both as "surface". Requiring AGL here renders
+// the latter as the literal "0 ft MSL", which no chart or briefing would say.
+func (a Altitude) IsSurface() bool { return a.Value == 0 && !a.Unlimited }
 
 // String renders an altitude the way a pilot would read it.
 func (a Altitude) String() string {

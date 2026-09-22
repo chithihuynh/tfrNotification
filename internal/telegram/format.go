@@ -75,7 +75,21 @@ const (
 )
 
 // RegionLabel is the headline suffix, e.g. "New TFR — Front Range".
+//
+// It is set once at worker start from REGION_LABEL (see SetRegionLabel) and is
+// read from workflow code when formatting messages. That is safe only because
+// it is cosmetic: it affects message text, never a control-flow decision, so a
+// change across a redeploy cannot make a replay diverge. Anything that steers
+// the workflow belongs in an activity instead.
 var RegionLabel = "Front Range"
+
+// SetRegionLabel configures the headline area name. Call it once, before the
+// worker starts polling.
+func SetRegionLabel(label string) {
+	if label != "" {
+		RegionLabel = label
+	}
+}
 
 // FormatNew builds the root "New TFR" message.
 func FormatNew(t *faa.TFR, now time.Time) string {

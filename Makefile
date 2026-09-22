@@ -1,4 +1,13 @@
-.PHONY: deps build test test-v lint fmt vet run-worker schedule dry-run clean fixtures
+.PHONY: deps build test test-v lint fmt vet run-worker schedule dry-run clean fixtures env-check
+
+# Load .env if present, so `make run-worker` picks up the credentials the README
+# tells you to put there. Go does not read .env on its own, and docker-compose's
+# env_file only covers the container. Variables already set in the environment
+# win, so `FILTER_MODE=state make dry-run` still overrides the file.
+ifneq (,$(wildcard .env))
+include .env
+export
+endif
 
 # Run this first: it resolves the dependency graph and writes go.sum.
 deps:
@@ -29,6 +38,21 @@ vet:
 	go vet ./...
 
 lint: fmt vet
+
+# Report whether credentials are actually visible, without printing them.
+env-check:
+	@if [ -f .env ]; then echo ".env found"; else echo ".env MISSING (cp env.example .env)"; fi
+	@if [ -n "$(TELEGRAM_BOT_TOKEN)" ]; then \
+		echo "TELEGRAM_BOT_TOKEN is set (len $$(printf %s "$(TELEGRAM_BOT_TOKEN)" | wc -c))"; \
+	else echo "TELEGRAM_BOT_TOKEN is EMPTY"; fi
+	@if [ -n "$(TELEGRAM_CHANNEL_ID)" ]; then \
+		echo "TELEGRAM_CHANNEL_ID = $(TELEGRAM_CHANNEL_ID)"; \
+	else echo "TELEGRAM_CHANNEL_ID is EMPTY"; fi
+	@# Catch an un-edited copy of env.example before Telegram answers with a 401.
+	@if [ "$(TELEGRAM_BOT_TOKEN)" = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11" ]; then \
+		echo "  !! TELEGRAM_BOT_TOKEN is still the env.example placeholder"; fi
+	@if [ "$(TELEGRAM_CHANNEL_ID)" = "-1001234567890" ]; then \
+		echo "  !! TELEGRAM_CHANNEL_ID is still the env.example placeholder"; fi
 
 run-worker:
 	go run ./cmd/worker
