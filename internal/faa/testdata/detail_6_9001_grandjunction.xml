@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SYNTHETIC FIXTURE - not a real FAA document.
+
+  A Colorado TFR well outside the Front Range: near Grand Junction, on the
+  western slope (39.06N 108.55W), 5 NM radius.
+
+  Expected: INCLUDED in state mode (state == CO), EXCLUDED in front_range mode.
+-->
+<XNOTAM-Update xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="0.1" origin="" created="2026-09-20T14:00:00">
+  <Group>
+    <Add>
+      <Not>
+        <NotUid>
+          <txtNameAcctFac>FDC</txtNameAcctFac>
+          <dateIndexYear>2026</dateIndexYear>
+          <noSeqNo>9001</noSeqNo>
+          <dateIssued>2026-09-20T14:00:00</dateIssued>
+        </NotUid>
+        <dateEffective>2026-09-21T14:00:00</dateEffective>
+        <dateExpire>2026-09-30T14:00:00</dateExpire>
+        <codeTimeZone>UTC</codeTimeZone>
+        <AffLocGroup>
+          <txtNameCity>GRAND JUNCTION</txtNameCity>
+          <txtNameUSState>COLORADO</txtNameUSState>
+        </AffLocGroup>
+        <codeFacility>ZDV</codeFacility>
+        <TfrNot>
+          <codeType>91.137(a)(2)</codeType>
+          <TFRAreaGroup>
+            <aseTFRArea>
+              <AseUid><codeType>RAS</codeType><codeId>33001</codeId></AseUid>
+              <txtName>Area A</txtName>
+              <codeDistVerUpper>ALT</codeDistVerUpper>
+              <valDistVerUpper>11000</valDistVerUpper>
+              <uomDistVerUpper>FT</uomDistVerUpper>
+              <codeDistVerLower>HEI</codeDistVerLower>
+              <valDistVerLower>0</valDistVerLower>
+              <uomDistVerLower>FT</uomDistVerLower>
+              <ScheduleGroup>
+                <dateEffective>2026-09-21T14:00:00</dateEffective>
+                <dateExpire>2026-09-30T14:00:00</dateExpire>
+              </ScheduleGroup>
+            </aseTFRArea>
+            <aseShapes>
+              <AseUid><codeType>PART</codeType><codeId>33002</codeId></AseUid>
+              <Abd>
+                <AbdUid><AseUid><codeType>PART</codeType><codeId>33002</codeId></AseUid></AbdUid>
+                <Avx>
+                  <codeType>CIR</codeType>
+                  <geoLat>39.06000000N</geoLat>
+                  <geoLong>108.55000000W</geoLong>
+                  <codeDatum>WGE</codeDatum>
+                  <valRadiusArc>5.0</valRadiusArc>
+                  <uomRadiusArc>NM</uomRadiusArc>
+                </Avx>
+              </Abd>
+            </aseShapes>
+          </TFRAreaGroup>
+        </TfrNot>
+        <codeFreeformText>false</codeFreeformText>
+      </Not>
+    </Add>
+  </Group>
+</XNOTAM-Update>

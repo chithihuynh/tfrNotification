@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SYNTHETIC FIXTURE - not a real FAA document.
+
+  The cross-border case. Filed with state = WYOMING, centred near Cheyenne
+  (41.14N 104.82W), but with a 40 NM radius that reaches roughly 23 NM south
+  across the state line into the Front Range region.
+
+  This is the fixture that proves pre-filtering on state == "CO" would be wrong:
+  in front_range mode it must be INCLUDED, in state mode EXCLUDED.
+-->
+<XNOTAM-Update xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="0.1" origin="" created="2026-09-20T18:00:00">
+  <Group>
+    <Add>
+      <Not>
+        <NotUid>
+          <txtNameAcctFac>FDC</txtNameAcctFac>
+          <dateIndexYear>2026</dateIndexYear>
+          <noSeqNo>4106</noSeqNo>
+          <dateIssued>2026-09-20T18:00:00</dateIssued>
+          <txtLocalName>260921 Wheatland, WY FIRE</txtLocalName>
+        </NotUid>
+        <dateEffective>2026-09-21T12:00:00</dateEffective>
+        <dateExpire>2026-10-03T12:00:00</dateExpire>
+        <codeTimeZone>UTC</codeTimeZone>
+        <AffLocGroup>
+          <txtNameCity>WHEATLAND</txtNameCity>
+          <txtNameUSState>WYOMING</txtNameUSState>
+        </AffLocGroup>
+        <codeFacility>ZDV</codeFacility>
+        <TfrNot>
+          <codeType>91.137(a)(2)</codeType>
+          <TFRAreaGroup>
+            <aseTFRArea>
+              <AseUid><codeType>RAS</codeType><codeId>32001</codeId></AseUid>
+              <txtName>Area A</txtName>
+              <codeDistVerUpper>ALT</codeDistVerUpper>
+              <valDistVerUpper>14000</valDistVerUpper>
+              <uomDistVerUpper>FT</uomDistVerUpper>
+              <codeDistVerLower>HEI</codeDistVerLower>
+              <valDistVerLower>0</valDistVerLower>
+              <uomDistVerLower>FT</uomDistVerLower>
+              <ScheduleGroup>
+                <dateEffective>2026-09-21T12:00:00</dateEffective>
+                <dateExpire>2026-10-03T12:00:00</dateExpire>
+              </ScheduleGroup>
+            </aseTFRArea>
+            <aseShapes>
+              <AseUid><codeType>PART</codeType><codeId>32002</codeId></AseUid>
+              <Abd>
+                <AbdUid><AseUid><codeType>PART</codeType><codeId>32002</codeId></AseUid></AbdUid>
+                <Avx>
+                  <codeType>CIR</codeType>
+                  <geoLat>41.14000000N</geoLat>
+                  <geoLong>104.82000000W</geoLong>
+                  <codeDatum>WGE</codeDatum>
+                  <valRadiusArc>40.0</valRadiusArc>
+                  <uomRadiusArc>NM</uomRadiusArc>
+                </Avx>
+              </Abd>
+            </aseShapes>
+          </TFRAreaGroup>
+        </TfrNot>
+        <codeFreeformText>false</codeFreeformText>
+      </Not>
+    </Add>
+  </Group>
+</XNOTAM-Update>

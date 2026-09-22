@@ -1,0 +1,58 @@
+[
+  {
+    "notam_id" : "6/4614",
+    "type" : "VIP",
+    "facility" : "ZDC",
+    "state" : "VA",
+    "description" : "Middleburg, VA, Tuesday, September 22, 2026 through Wednesday, September 23, 2026 Local",
+    "creation_date" : "09/22/2026"
+  },
+  {
+    "notam_id" : "6/4585",
+    "type" : "HAZARDS",
+    "facility" : "FDC",
+    "state" : "TX",
+    "description" : "BROWNSVILLE, TX, Wednesday, September 23, 2026 through Wednesday, October 7, 2026 UTC",
+    "creation_date" : "09/22/2026"
+  },
+  {
+    "notam_id" : "6/2710",
+    "type" : "HAZARDS",
+    "facility" : "ZDV",
+    "state" : "CO",
+    "description" : "13NM NE PAGOSA SPRINGS, CO, Monday, September 14, 2026 through Monday, September 28, 2026 UTC",
+    "creation_date" : "09/13/2026"
+  },
+  {
+    "notam_id" : "6/4106",
+    "type" : "HAZARDS",
+    "facility" : "ZDV",
+    "state" : "WY",
+    "description" : "16NM SW WHEATLAND, WY, Monday, September 21, 2026 through Saturday, October 3, 2026 UTC",
+    "creation_date" : "09/20/2026"
+  },
+  {
+    "notam_id" : "6/2513",
+    "type" : "HAZARDS",
+    "facility" : "ZAB",
+    "state" : "NM",
+    "description" : "28NM SE ALBUQUERQUE, NM, Saturday, September 12, 2026 through Saturday, September 26, 2026 UTC",
+    "creation_date" : "09/11/2026"
+  },
+  {
+    "notam_id" : "6/4244",
+    "type" : "UAS PUBLIC GATHERING",
+    "facility" : "ZKC",
+    "state" : "KS",
+    "description" : "Bonner Springs, KS, Saturday, September 26, 2026 through Sunday, September 27, 2026 UTC",
+    "creation_date" : "09/21/2026"
+  },
+  {
+    "notam_id" : "6/9100",
+    "type" : "SECURITY",
+    "facility" : "ZMA",
+    "state" : "FL",
+    "description" : "ORLANDO, FL, Saturday, September 26, 2026 through Saturday, September 26, 2026 UTC",
+    "creation_date" : "09/20/2026"
+  }
+]

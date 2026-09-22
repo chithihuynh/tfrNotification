@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SYNTHETIC FIXTURE - not a real FAA document.
+
+  Structure copied from the real detail_6_4614.xml capture; values invented to
+  exercise the pre-scheduled sporting-event case:
+    - stadium TFR over Folsom Field, Boulder CO (40.009N 105.267W)
+    - circle radius 3 NM, surface to 3,000 ft AGL
+    - created 5 days before kickoff; effective 1 hour before kickoff
+      (2026-10-03 17:00Z = 11:00 AM MDT) until 1 hour after the scheduled end
+      (2026-10-03 23:30Z = 5:30 PM MDT)
+-->
+<XNOTAM-Update xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="0.1" origin="" created="2026-09-28T12:00:00">
+  <Group>
+    <Add>
+      <Not>
+        <NotUid>
+          <txtNameAcctFac>FDC</txtNameAcctFac>
+          <dateIndexYear>2026</dateIndexYear>
+          <noSeqNo>1234</noSeqNo>
+          <dateIssued>2026-09-28T12:00:00</dateIssued>
+          <txtLocalName>261003 Boulder, CO STADIUM</txtLocalName>
+        </NotUid>
+        <codeDailyOper>false</codeDailyOper>
+        <dateEffective>2026-10-03T17:00:00</dateEffective>
+        <dateExpire>2026-10-03T23:30:00</dateExpire>
+        <codeTimeZone>MDT</codeTimeZone>
+        <codeExpirationTimeZone>MDT</codeExpirationTimeZone>
+        <AffLocGroup>
+          <txtNameCity>Boulder</txtNameCity>
+          <txtNameUSState>COLORADO</txtNameUSState>
+        </AffLocGroup>
+        <codeFacility>ZDV</codeFacility>
+        <TfrNot>
+          <codeType>99.7</codeType>
+          <TFRAreaGroup>
+            <aseTFRArea>
+              <AseUid><codeType>RAS</codeType><codeId>31001</codeId></AseUid>
+              <txtName>Area A</txtName>
+              <codeDistVerUpper>HEI</codeDistVerUpper>
+              <valDistVerUpper>3000</valDistVerUpper>
+              <uomDistVerUpper>FT</uomDistVerUpper>
+              <codeDistVerLower>HEI</codeDistVerLower>
+              <valDistVerLower>0</valDistVerLower>
+              <uomDistVerLower>FT</uomDistVerLower>
+              <ScheduleGroup>
+                <isTimeSeparate>FALSE</isTimeSeparate>
+                <dateEffective>2026-10-03T17:00:00</dateEffective>
+                <dateExpire>2026-10-03T23:30:00</dateExpire>
+              </ScheduleGroup>
+            </aseTFRArea>
+            <aseShapes>
+              <AseUid><codeType>PART</codeType><codeId>31002</codeId></AseUid>
+              <Abd>
+                <AbdUid><AseUid><codeType>PART</codeType><codeId>31002</codeId></AseUid></AbdUid>
+                <txtRmk>31002</txtRmk>
+                <Avx>
+                  <codeType>CIR</codeType>
+                  <geoLat>40.00900000N</geoLat>
+                  <geoLong>105.26700000W</geoLong>
+                  <codeDatum>WGE</codeDatum>
+                  <valRadiusArc>3.0</valRadiusArc>
+                  <uomRadiusArc>NM</uomRadiusArc>
+                </Avx>
+              </Abd>
+            </aseShapes>
+          </TFRAreaGroup>
+        </TfrNot>
+        <txtDescrUSNS>!FDC 6/1234 ZDV CO..AIRSPACE BOULDER, CO..TEMPORARY FLIGHT RESTRICTIONS. SPECIAL SECURITY INSTRUCTIONS FOR STADIUM WI AN AREA DEFINED AS 3NM RADIUS OF 400032N1051601W SFC-3000FT AGL.</txtDescrUSNS>
+        <codeFreeformText>false</codeFreeformText>
+      </Not>
+    </Add>
+  </Group>
+</XNOTAM-Update>

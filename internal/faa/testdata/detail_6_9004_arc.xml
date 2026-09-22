@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SYNTHETIC FIXTURE - not a real FAA document.
+
+  Exercises polyarc parsing: a "keyhole" boundary made of two straight legs and
+  one clockwise arc (CWA) about 39.75N 104.99W, which the parser must densify
+  into vertices before any polygon test can run.
+
+  Per AIXM 4.5, an Avx's codeType describes the segment STARTING at that vertex,
+  so the CWA vertex below sweeps from itself to the next vertex about geoLatArc/
+  geoLongArc.
+-->
+<XNOTAM-Update xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="0.1" origin="" created="2026-09-22T11:00:00">
+  <Group>
+    <Add>
+      <Not>
+        <NotUid>
+          <txtNameAcctFac>FDC</txtNameAcctFac>
+          <dateIndexYear>2026</dateIndexYear>
+          <noSeqNo>9004</noSeqNo>
+          <dateIssued>2026-09-22T11:00:00</dateIssued>
+        </NotUid>
+        <dateEffective>2026-09-23T11:00:00</dateEffective>
+        <dateExpire>2026-09-23T23:00:00</dateExpire>
+        <codeTimeZone>UTC</codeTimeZone>
+        <AffLocGroup>
+          <txtNameCity>DENVER</txtNameCity>
+          <txtNameUSState>COLORADO</txtNameUSState>
+        </AffLocGroup>
+        <codeFacility>ZDV</codeFacility>
+        <TfrNot>
+          <codeType>91.141</codeType>
+          <TFRAreaGroup>
+            <aseTFRArea>
+              <AseUid><codeType>RAS</codeType><codeId>35001</codeId></AseUid>
+              <txtName>Area A</txtName>
+              <codeDistVerUpper>HEI</codeDistVerUpper>
+              <valDistVerUpper>5000</valDistVerUpper>
+              <uomDistVerUpper>FT</uomDistVerUpper>
+              <codeDistVerLower>HEI</codeDistVerLower>
+              <valDistVerLower>0</valDistVerLower>
+              <uomDistVerLower>FT</uomDistVerLower>
+              <ScheduleGroup>
+                <dateEffective>2026-09-23T11:00:00</dateEffective>
+                <dateExpire>2026-09-23T23:00:00</dateExpire>
+              </ScheduleGroup>
+            </aseTFRArea>
+            <aseShapes>
+              <AseUid><codeType>PART</codeType><codeId>35002</codeId></AseUid>
+              <Abd>
+                <AbdUid><AseUid><codeType>PART</codeType><codeId>35002</codeId></AseUid></AbdUid>
+                <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.75000000N</geoLat><geoLong>104.99000000W</geoLong></Avx>
+                <Avx>
+                  <codeDatum>WGE</codeDatum>
+                  <codeType>CWA</codeType>
+                  <geoLat>39.83333333N</geoLat>
+                  <geoLong>104.99000000W</geoLong>
+                  <geoLatArc>39.75000000N</geoLatArc>
+                  <geoLongArc>104.99000000W</geoLongArc>
+                  <valRadiusArc>5.0</valRadiusArc>
+                  <uomRadiusArc>NM</uomRadiusArc>
+                </Avx>
+                <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.66666667N</geoLat><geoLong>104.99000000W</geoLong></Avx>
+                <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.75000000N</geoLat><geoLong>104.99000000W</geoLong></Avx>
+              </Abd>
+            </aseShapes>
+          </TFRAreaGroup>
+        </TfrNot>
+        <codeFreeformText>false</codeFreeformText>
+      </Not>
+    </Add>
+  </Group>
+</XNOTAM-Update>

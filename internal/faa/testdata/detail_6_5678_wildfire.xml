@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SYNTHETIC FIXTURE - not a real FAA document.
+
+  Structure copied from the real detail_6_4614.xml capture; values invented to
+  exercise the wildfire case:
+    - 14 CFR 91.137 hazards TFR, 15 NM W of Fort Collins, CO
+    - circle at 40.60N 105.35W, radius 5 NM, surface to 12,000 ft MSL
+    - effective immediately, and NO <dateExpire> element at all, which is how
+      the feed expresses "until further notice". The parser must read this as
+      "permanent until removed", never as the zero time.
+-->
+<XNOTAM-Update xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="0.1" origin="" created="2026-09-22T09:40:00">
+  <Group>
+    <Add>
+      <Not>
+        <NotUid>
+          <txtNameAcctFac>FDC</txtNameAcctFac>
+          <dateIndexYear>2026</dateIndexYear>
+          <noSeqNo>5678</noSeqNo>
+          <dateIssued>2026-09-22T15:35:00</dateIssued>
+          <txtLocalName>260922 Fort Collins, CO FIRE</txtLocalName>
+        </NotUid>
+        <codeDailyOper>false</codeDailyOper>
+        <dateEffective>2026-09-22T15:40:00</dateEffective>
+        <codeTimeZone>UTC</codeTimeZone>
+        <AffLocGroup>
+          <txtNameCity>FORT COLLINS</txtNameCity>
+          <txtNameUSState>COLORADO</txtNameUSState>
+        </AffLocGroup>
+        <codeFacility>ZDV</codeFacility>
+        <TfrNot>
+          <codeType>91.137(a)(1)</codeType>
+          <TFRAreaGroup>
+            <aseTFRArea>
+              <AseUid><codeType>RAS</codeType><codeId>30001</codeId></AseUid>
+              <txtName>Area A</txtName>
+              <codeDistVerUpper>ALT</codeDistVerUpper>
+              <valDistVerUpper>12000</valDistVerUpper>
+              <uomDistVerUpper>FT</uomDistVerUpper>
+              <codeDistVerLower>HEI</codeDistVerLower>
+              <valDistVerLower>0</valDistVerLower>
+              <uomDistVerLower>FT</uomDistVerLower>
+              <ScheduleGroup>
+                <isTimeSeparate>FALSE</isTimeSeparate>
+                <dateEffective>2026-09-22T15:40:00</dateEffective>
+              </ScheduleGroup>
+            </aseTFRArea>
+            <aseShapes>
+              <AseUid><codeType>PART</codeType><codeId>30002</codeId></AseUid>
+              <Abd>
+                <AbdUid><AseUid><codeType>PART</codeType><codeId>30002</codeId></AseUid></AbdUid>
+                <txtRmk>30002</txtRmk>
+                <Avx>
+                  <codeType>CIR</codeType>
+                  <geoLat>40.60000000N</geoLat>
+                  <geoLong>105.35000000W</geoLong>
+                  <codeDatum>WGE</codeDatum>
+                  <valRadiusArc>5.0</valRadiusArc>
+                  <uomRadiusArc>NM</uomRadiusArc>
+                </Avx>
+              </Abd>
+            </aseShapes>
+          </TFRAreaGroup>
+        </TfrNot>
+        <txtDescrUSNS>!FDC 6/5678 ZDV CO..AIRSPACE 15NM W OF FORT COLLINS, CO..TEMPORARY FLIGHT RESTRICTIONS. PURSUANT TO 14 CFR SECTION 91.137(A)(1) TEMPORARY FLIGHT RESTRICTIONS ARE IN EFFECT FOR FIRE FIGHTING WI AN AREA DEFINED AS 5NM RADIUS OF 403600N1052100W SFC-12000FT MSL.</txtDescrUSNS>
+        <codeFreeformText>false</codeFreeformText>
+      </Not>
+    </Add>
+  </Group>
+</XNOTAM-Update>

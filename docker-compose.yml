@@ -1,0 +1,64 @@
+# Local development stack: a Temporal dev server plus the TFR notifier worker.
+#
+#   docker compose up -d temporal
+#   docker compose run --rm scheduler-setup
+#   docker compose up worker
+#
+# If you would rather not use Docker for Temporal, run the dev server directly:
+#   temporal server start-dev
+# and point TEMPORAL_HOSTPORT at localhost:7233.
+
+services:
+  temporal:
+    image: temporalio/auto-setup:1.25.2
+    container_name: tfr-temporal
+    ports:
+      - "7233:7233"
+    environment:
+      - DB=sqlite
+      - SQLITE_MODE=memory
+      - ENABLE_ES=false
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "namespace", "list", "--address", "127.0.0.1:7233"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  temporal-ui:
+    image: temporalio/ui:2.31.2
+    container_name: tfr-temporal-ui
+    depends_on:
+      temporal:
+        condition: service_healthy
+    ports:
+      - "8233:8080"
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+      - TEMPORAL_CORS_ORIGINS=http://localhost:3000
+
+  worker:
+    build: .
+    container_name: tfr-worker
+    depends_on:
+      temporal:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - TEMPORAL_HOSTPORT=temporal:7233
+      - REGION_GEOJSON_PATH=/app/configs/front_range.geojson
+    restart: unless-stopped
+
+  # One-shot: creates or updates the polling schedule, then exits.
+  scheduler-setup:
+    build: .
+    entrypoint: ["/app/scheduler-setup"]
+    depends_on:
+      temporal:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - TEMPORAL_HOSTPORT=temporal:7233
+    restart: "no"

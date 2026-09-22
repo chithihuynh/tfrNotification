@@ -1,0 +1,26 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Colorado Front Range",
+        "description": "Roughly Fort Collins south to Pueblo, from the foothills east to about I-25 plus a margin. Tune these vertices to taste; the service re-reads this file on worker start."
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-105.45, 40.75],
+            [-104.55, 40.75],
+            [-104.45, 39.40],
+            [-104.40, 38.15],
+            [-105.10, 38.15],
+            [-105.30, 39.40],
+            [-105.45, 40.75]
+          ]
+        ]
+      }
+    }
+  ]
+}

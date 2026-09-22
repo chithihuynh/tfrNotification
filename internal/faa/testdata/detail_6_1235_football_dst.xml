@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SYNTHETIC FIXTURE - not a real FAA document.
+
+  Same shape as detail_6_1234_football.xml, but deliberately straddling the
+  end of daylight saving time. In 2026 the change is 02:00 MDT on Sunday
+  November 1, when clocks go back to 01:00 MST.
+
+    dateEffective 2026-11-01T07:00:00Z -> 01:00 AM MDT (UTC-6)
+    dateExpire    2026-11-01T15:00:00Z -> 08:00 AM MST (UTC-7)
+
+  The same TFR must therefore render MDT on its start line and MST on its end
+  line. Anything that hard-codes a single offset gets this wrong.
+-->
+<XNOTAM-Update xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="0.1" origin="" created="2026-10-27T12:00:00">
+  <Group>
+    <Add>
+      <Not>
+        <NotUid>
+          <txtNameAcctFac>FDC</txtNameAcctFac>
+          <dateIndexYear>2026</dateIndexYear>
+          <noSeqNo>1235</noSeqNo>
+          <dateIssued>2026-10-27T12:00:00</dateIssued>
+          <txtLocalName>261101 Boulder, CO STADIUM DST</txtLocalName>
+        </NotUid>
+        <codeDailyOper>false</codeDailyOper>
+        <dateEffective>2026-11-01T07:00:00</dateEffective>
+        <dateExpire>2026-11-01T15:00:00</dateExpire>
+        <codeTimeZone>MDT</codeTimeZone>
+        <codeExpirationTimeZone>MST</codeExpirationTimeZone>
+        <AffLocGroup>
+          <txtNameCity>Boulder</txtNameCity>
+          <txtNameUSState>COLORADO</txtNameUSState>
+        </AffLocGroup>
+        <codeFacility>ZDV</codeFacility>
+        <TfrNot>
+          <codeType>99.7</codeType>
+          <TFRAreaGroup>
+            <aseTFRArea>
+              <AseUid><codeType>RAS</codeType><codeId>31101</codeId></AseUid>
+              <txtName>Area A</txtName>
+              <codeDistVerUpper>HEI</codeDistVerUpper>
+              <valDistVerUpper>3000</valDistVerUpper>
+              <uomDistVerUpper>FT</uomDistVerUpper>
+              <codeDistVerLower>HEI</codeDistVerLower>
+              <valDistVerLower>0</valDistVerLower>
+              <uomDistVerLower>FT</uomDistVerLower>
+              <ScheduleGroup>
+                <dateEffective>2026-11-01T07:00:00</dateEffective>
+                <dateExpire>2026-11-01T15:00:00</dateExpire>
+              </ScheduleGroup>
+            </aseTFRArea>
+            <aseShapes>
+              <AseUid><codeType>PART</codeType><codeId>31102</codeId></AseUid>
+              <Abd>
+                <AbdUid><AseUid><codeType>PART</codeType><codeId>31102</codeId></AseUid></AbdUid>
+                <Avx>
+                  <codeType>CIR</codeType>
+                  <geoLat>40.00900000N</geoLat>
+                  <geoLong>105.26700000W</geoLong>
+                  <codeDatum>WGE</codeDatum>
+                  <valRadiusArc>3.0</valRadiusArc>
+                  <uomRadiusArc>NM</uomRadiusArc>
+                </Avx>
+              </Abd>
+            </aseShapes>
+          </TFRAreaGroup>
+        </TfrNot>
+        <codeFreeformText>false</codeFreeformText>
+      </Not>
+    </Add>
+  </Group>
+</XNOTAM-Update>

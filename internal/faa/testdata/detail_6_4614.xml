@@ -1,0 +1,197 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  REAL FAA DOCUMENT, captured 2026-09-22 from
+  https://tfr.faa.gov/download/detail_6_4614.xml
+
+  Only the <txtDescrModern> element has been abridged: it carries a large blob of
+  escaped presentation HTML that the parser ignores entirely. Every structural
+  element, coordinate, timestamp and altitude is byte-for-byte as served, so this
+  is the fixture that pins the parser to the real schema.
+-->
+<XNOTAM-Update xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="0.1" origin="" created="2026-09-22T10:46:56">
+  <Group>
+    <Add>
+      <Not>
+        <NotUid>
+          <txtNameAcctFac>FDC</txtNameAcctFac>
+          <dateIndexYear>2026</dateIndexYear>
+          <noSeqNo>4614</noSeqNo>
+          <dateIssued>2026-09-22T15:44:07</dateIssued>
+          <txtLocalName>260922-23 MIddleburg, VA VIP</txtLocalName>
+          <codeGUID>4f6eccab-af64-4d79-8563-be40f4a15c40</codeGUID>
+          <noUSNSWorkNo>TFR24ab1b139337</noUSNSWorkNo>
+        </NotUid>
+        <codeDailyOper>false</codeDailyOper>
+        <dateEffective>2026-09-22T19:45:00</dateEffective>
+        <dateExpire>2026-09-23T23:00:00</dateExpire>
+        <codeTimeZone>EDT</codeTimeZone>
+        <codeExpirationTimeZone>EDT</codeExpirationTimeZone>
+        <AffLocGroup>
+          <txtNameCity>Middleburg</txtNameCity>
+          <txtNameUSState>VIRGINIA</txtNameUSState>
+        </AffLocGroup>
+        <codeFacility>ZDC</codeFacility>
+        <TfrNot>
+          <codeType>91.141</codeType>
+          <TFRAreaGroup>
+            <aseTFRArea>
+              <AseUid>
+                <codeType>RAS</codeType>
+                <codeId>24216</codeId>
+              </AseUid>
+              <txtName>Area A</txtName>
+              <codeDistVerUpper>HEI</codeDistVerUpper>
+              <valDistVerUpper>4999</valDistVerUpper>
+              <uomDistVerUpper>FT</uomDistVerUpper>
+              <codeDistVerLower>HEI</codeDistVerLower>
+              <valDistVerLower>0</valDistVerLower>
+              <uomDistVerLower>FT</uomDistVerLower>
+              <Att>
+                <codeWorkHr>NOTAM</codeWorkHr>
+              </Att>
+              <codeExclVerUpper>INCLUDE</codeExclVerUpper>
+              <codeExclVerLower>INCLUDE</codeExclVerLower>
+              <isScheduledTfrArea>FALSE</isScheduledTfrArea>
+              <ScheduleGroup>
+                <isTimeSeparate>FALSE</isTimeSeparate>
+                <dateEffective>2026-09-22T19:45:00</dateEffective>
+                <dateExpire>2026-09-23T23:00:00</dateExpire>
+              </ScheduleGroup>
+            </aseTFRArea>
+            <Aac>
+              <AacUid>
+                <AseUidChi>
+                  <codeType>RAS</codeType>
+                  <codeId>24216</codeId>
+                </AseUidChi>
+                <AseUidPar>
+                  <codeType>PART</codeType>
+                  <codeId>24217</codeId>
+                </AseUidPar>
+              </AacUid>
+              <codeType>BOM</codeType>
+              <codeOpr>BASE</codeOpr>
+            </Aac>
+            <abdMergedArea>
+              <AbdUid>
+                <AseUid>
+                  <codeType>RAS</codeType>
+                  <codeId>24216</codeId>
+                </AseUid>
+              </AbdUid>
+              <txtRmk>24216</txtRmk>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.04813392N</geoLat><geoLong>077.75583333W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.04686524N</geoLat><geoLong>077.73725881W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.04309788N</geoLat><geoLong>077.71925062W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.03694669N</geoLat><geoLong>077.70235761W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.02859916N</geoLat><geoLong>077.68709435W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.01830963N</geoLat><geoLong>077.67392527W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.00639151N</geoLat><geoLong>077.6632505W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.99320762N</geoLat><geoLong>077.65539371W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.97915915N</geoLat><geoLong>077.65059235W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.96467331N</geoLat><geoLong>077.6489906W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.95019039N</geoLat><geoLong>077.6506352W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.93615031N</geoLat><geoLong>077.65547424W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.92297928N</geoLat><geoLong>077.663359W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.91107692N</geoLat><geoLong>077.67404866W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.90080416N</geoLat><geoLong>077.68721774W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.8924724N</geoLat><geoLong>077.70246612W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.88633406N</geoLat><geoLong>077.71933115W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.88257509N</geoLat><geoLong>077.73730166W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.88130933N</geoLat><geoLong>077.75583333W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.88257509N</geoLat><geoLong>077.774365W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.88633406N</geoLat><geoLong>077.79233551W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.8924724N</geoLat><geoLong>077.80920054W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.90080416N</geoLat><geoLong>077.82444892W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.91107692N</geoLat><geoLong>077.837618W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.92297928N</geoLat><geoLong>077.84830766W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.93615031N</geoLat><geoLong>077.85619242W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.95019039N</geoLat><geoLong>077.86103146W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.96467331N</geoLat><geoLong>077.86267606W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.97915915N</geoLat><geoLong>077.86107431W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>38.99320762N</geoLat><geoLong>077.85627295W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.00639151N</geoLat><geoLong>077.84841616W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.01830963N</geoLat><geoLong>077.83774139W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.02859916N</geoLat><geoLong>077.82457231W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.03694669N</geoLat><geoLong>077.80930905W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.04309788N</geoLat><geoLong>077.79241604W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.04686524N</geoLat><geoLong>077.77440785W</geoLong></Avx>
+              <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.04813392N</geoLat><geoLong>077.75583333W</geoLong></Avx>
+            </abdMergedArea>
+            <aseShapes>
+              <AseUid>
+                <codeType>PART</codeType>
+                <codeId>24217</codeId>
+              </AseUid>
+              <Att>
+                <codeWorkHr>NOTAM</codeWorkHr>
+              </Att>
+              <Abd>
+                <AbdUid>
+                  <AseUid>
+                    <codeType>PART</codeType>
+                    <codeId>24217</codeId>
+                  </AseUid>
+                </AbdUid>
+                <txtRmk>24217</txtRmk>
+                <Avx>
+                  <codeType>CIR</codeType>
+                  <geoLat>38.96472222N</geoLat>
+                  <geoLong>077.75583333W</geoLong>
+                  <codeDatum>WGE</codeDatum>
+                  <valRadiusArc>5.0</valRadiusArc>
+                  <uomRadiusArc>NM</uomRadiusArc>
+                  <Frd>
+                    <FrdUid>
+                      <DpnUid>
+                        <codeId>AML13</codeId>
+                        <geoLat>38.96472222N</geoLat>
+                        <geoLong>077.75583333W</geoLong>
+                      </DpnUid>
+                    </FrdUid>
+                    <Ain>
+                      <VorUid>
+                        <codeId>AML</codeId>
+                        <geoLat>38.93459647N</geoLat>
+                        <geoLong>077.46669517W</geoLong>
+                      </VorUid>
+                      <valAngleBrg>286.0</valAngleBrg>
+                    </Ain>
+                    <Din>
+                      <DmeUid>
+                        <codeId>AML</codeId>
+                        <geoLat>38.93459647N</geoLat>
+                        <geoLong>077.46669517W</geoLong>
+                      </DmeUid>
+                      <valDist>13.7</valDist>
+                      <uomDist>NM</uomDist>
+                    </Din>
+                    <txtRmk>ARMEL</txtRmk>
+                  </Frd>
+                </Avx>
+              </Abd>
+            </aseShapes>
+            <InstructionsGroup>
+              <txtInstr>EXC THE FLT OPS LISTED BLW: </txtInstr>
+              <txtInstr>1. ACFT MUST BE SQUAWKING AN ATC DISCRETE BEACON CODE AT ALL TIMES WHILE IN THE TFR AND MUST REMAIN IN TWO-WAY RADIO COM WITH ATC. </txtInstr>
+              <txtInstr>2. LAW ENFORCEMENT, FIREFIGHTING, AND MEDEVAC/AIR AMBULANCE FLIGHTS ON ACT MISSIONS. </txtInstr>
+              <txtInstr>3. TRANSIENT OPS ARE AUTH FOR SAFETY OF FLT OR TO MEET OPERATIONAL DEMANDS. </txtInstr>
+              <txtInstr>4. ACFT MAY NOT LOITER.</txtInstr>
+            </InstructionsGroup>
+            <codeIncFRD>TRUE</codeIncFRD>
+            <codeShpPrt>COMPOSITE</codeShpPrt>
+            <codeLclTime>TRUE</codeLclTime>
+            <codeAuthATC>FALSE</codeAuthATC>
+          </TFRAreaGroup>
+          <TemplateType>VPOTUS_Language</TemplateType>
+          <codeCtrlFacilityType>ARTCC</codeCtrlFacilityType>
+        </TfrNot>
+        <codeCoordFacilityType>ARTCC</codeCoordFacilityType>
+        <txtDescrUSNS>!FDC 6/4614 ZDC VA..AIRSPACE MIDDLEBURG, VIRGINIA..TEMPORARY FLIGHT RESTRICTIONS. SEPTEMBER 22-23, 2026 LOCAL. PURSUANT TO 14 CFR 91.141, ALL ACFT FLT OPS INCLUDING REMOTE CONTROLLED ACFT OPS ARE PROHIBITED: WI AN AREA DEFINED AS 5NM RADIUS OF 385753N0774521W (AML286013.7) SFC-4999FT AGL EFFECTIVE 2609221945 UTC (1545 LOCAL 09/22/26) UNTIL 2609232300 UTC (1900 LOCAL 09/23/26). 2609221945-2609232300</txtDescrUSNS>
+        <txtDescrTraditional>!FDC 6/4614 ZDC VA..AIRSPACE MIDDLEBURG, VIRGINIA..TEMPORARY FLIGHT RESTRICTIONS.</txtDescrTraditional>
+        <txtDescrModern>&lt;html&gt;ABRIDGED IN FIXTURE: presentation HTML, not parsed.&lt;/html&gt;</txtDescrModern>
+        <codeFreeformText>false</codeFreeformText>
+      </Not>
+    </Add>
+  </Group>
+</XNOTAM-Update>

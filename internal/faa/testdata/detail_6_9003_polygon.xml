@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SYNTHETIC FIXTURE - not a real FAA document.
+
+  A polygon TFR that straddles the region's eastern boundary. The box runs from
+  105.70W (inside the region) east to 104.20W (outside it) between 39.00N and
+  39.20N, so a correct intersection test must include it even though a large
+  part of the box lies outside.
+
+  Uses GRC vertices, the same primitive the real feed uses for non-circular areas.
+-->
+<XNOTAM-Update xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="0.1" origin="" created="2026-09-22T10:00:00">
+  <Group>
+    <Add>
+      <Not>
+        <NotUid>
+          <txtNameAcctFac>FDC</txtNameAcctFac>
+          <dateIndexYear>2026</dateIndexYear>
+          <noSeqNo>9003</noSeqNo>
+          <dateIssued>2026-09-22T10:00:00</dateIssued>
+        </NotUid>
+        <dateEffective>2026-09-23T10:00:00</dateEffective>
+        <dateExpire>2026-09-24T10:00:00</dateExpire>
+        <codeTimeZone>UTC</codeTimeZone>
+        <AffLocGroup>
+          <txtNameCity>DENVER</txtNameCity>
+          <txtNameUSState>COLORADO</txtNameUSState>
+        </AffLocGroup>
+        <codeFacility>ZDV</codeFacility>
+        <TfrNot>
+          <codeType>91.145</codeType>
+          <TFRAreaGroup>
+            <aseTFRArea>
+              <AseUid><codeType>RAS</codeType><codeId>34001</codeId></AseUid>
+              <txtName>Area A</txtName>
+              <codeDistVerUpper>ALT</codeDistVerUpper>
+              <valDistVerUpper>8000</valDistVerUpper>
+              <uomDistVerUpper>FT</uomDistVerUpper>
+              <codeDistVerLower>HEI</codeDistVerLower>
+              <valDistVerLower>0</valDistVerLower>
+              <uomDistVerLower>FT</uomDistVerLower>
+              <ScheduleGroup>
+                <dateEffective>2026-09-23T10:00:00</dateEffective>
+                <dateExpire>2026-09-24T10:00:00</dateExpire>
+              </ScheduleGroup>
+            </aseTFRArea>
+            <aseShapes>
+              <AseUid><codeType>PART</codeType><codeId>34002</codeId></AseUid>
+              <Abd>
+                <AbdUid><AseUid><codeType>PART</codeType><codeId>34002</codeId></AseUid></AbdUid>
+                <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.20000000N</geoLat><geoLong>104.70000000W</geoLong></Avx>
+                <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.20000000N</geoLat><geoLong>104.20000000W</geoLong></Avx>
+                <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.00000000N</geoLat><geoLong>104.20000000W</geoLong></Avx>
+                <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.00000000N</geoLat><geoLong>104.70000000W</geoLong></Avx>
+                <Avx><codeDatum>WGE</codeDatum><codeType>GRC</codeType><geoLat>39.20000000N</geoLat><geoLong>104.70000000W</geoLong></Avx>
+              </Abd>
+            </aseShapes>
+          </TFRAreaGroup>
+        </TfrNot>
+        <codeFreeformText>false</codeFreeformText>
+      </Not>
+    </Add>
+  </Group>
+</XNOTAM-Update>
