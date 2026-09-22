@@ -101,6 +101,337 @@ mkdir -p internal/activities internal/workflows
 
 ---
 
+## Part 0.5 — The Go you'll need
+
+If you've done a Go tour but haven't written much, this section covers the
+patterns that show up constantly below. Every example is real code from this
+repo. Skim it now; come back when something looks unfamiliar.
+
+### Packages, and why `internal/` is special
+
+A Go package is a directory. The first line of every file declares which package
+it belongs to, and it must match across the directory:
+
+```go
+package faa
+```
+
+You import by full module path, not relative path. The module name is in
+`go.mod` — ours is `github.com/chithihuynh/tfrNotification`, so:
+
+```go
+import "github.com/chithihuynh/tfrNotification/internal/faa"
+```
+
+Then you use it as `faa.ParseDetail(...)` — the last path element is the name.
+
+`internal/` is enforced by the compiler: nothing outside this module can import
+those packages. It's how you say "this is ours, not API." Code in `cmd/` is the
+opposite — each subdirectory is a `package main` with a `func main()`, which is
+how you get a runnable binary. `go run ./cmd/tfrcheck` runs that one.
+
+**Import cycles are illegal.** Package A cannot import B if B imports A. You'll
+hit this in Part 1: `workflows` needs activity names, and `activities` needs the
+workflow's name and signal names. The fix is to put the shared contract in one
+package and have the dependency point one way. I put it in `activities`, in a
+file called `contract.go`, so `workflows` imports `activities` and never the
+reverse.
+
+### Exported means capitalised
+
+```go
+func ParseDetail(...)   // exported: other packages can call it
+func parseArea(...)     // unexported: only visible inside package faa
+```
+
+Same for struct fields, types, constants. There's no `public`/`private`
+keyword — it's purely the first letter. This bites when serialising: **JSON and
+Temporal can only see exported fields.** A lowercase field silently won't
+round-trip.
+
+### Structs and struct tags
+
+A struct groups fields. The backtick string after a field is a **tag** — metadata
+other libraries read via reflection:
+
+```go
+type ListEntry struct {
+    NotamID  string `json:"notam_id"`
+    Type     string `json:"type"`
+    Facility string `json:"facility"`
+}
+```
+
+The tag tells `encoding/json` that the Go field `NotamID` maps to the JSON key
+`notam_id`. Without it you'd get `NotamID` as the key, which wouldn't match the
+FAA's feed.
+
+This matters for Temporal: **activity inputs and outputs get serialised to
+JSON** and stored in history. Always use a struct with tags rather than loose
+parameters, so you can add a field later without breaking workflows already
+running against the old shape.
+
+### Methods and pointer receivers
+
+A method is a function with a receiver before the name:
+
+```go
+func (a *Activities) PostMessage(ctx context.Context, in PostMessageInput) (*PostMessageOutput, error)
+//   ^^^^^^^^^^^^^^ receiver
+```
+
+`*Activities` is a **pointer receiver** — the method gets a pointer to the
+struct, so it can see shared fields (the Telegram client, the config) without
+them being globals. That's why activities are methods on a struct here: it's
+dependency injection without magic.
+
+`(a Activities)` without the `*` would copy the struct on every call. Rule of
+thumb: use a pointer receiver unless you have a specific reason not to, and
+don't mix the two on one type.
+
+### Pointers, `nil`, and zero values
+
+Every Go type has a **zero value** you get when you don't set anything: `0` for
+numbers, `""` for strings, `nil` for pointers/slices/maps, and for a struct,
+every field zeroed. There's no "undefined."
+
+That creates a real design problem this codebase hits head-on. A TFR may have no
+end time — wildfires run "until further notice." If you model it as:
+
+```go
+End time.Time   // BAD
+```
+
+then "no end time" is indistinguishable from the zero time, which is
+January 1, year 1. Every consumer would read the TFR as having expired two
+thousand years ago. The workflow would fire its end timer instantly and post
+"ended" seconds after "new."
+
+So it's a pointer, where `nil` genuinely means absent:
+
+```go
+End *time.Time `json:"end,omitempty"`
+
+func (t *TFR) HasEnd() bool { return t.End != nil && !t.End.IsZero() }
+```
+
+`*time.Time` reads as "pointer to a time." `*t.End` dereferences it to get the
+value. **Dereferencing a nil pointer panics**, so always check first — that's
+what `HasEnd()` is for.
+
+Use a pointer for "optional." Use the value type when zero is a legitimate value.
+
+### Multiple returns, and errors
+
+Go functions return several values, and errors are ordinary return values rather
+than exceptions:
+
+```go
+tfr, err := faa.ParseDetail(data, entry)
+if err != nil {
+    return nil, fmt.Errorf("parse detail for %s: %w", notamID, err)
+}
+```
+
+`:=` declares and assigns; `=` assigns to something already declared.
+
+`%w` in `fmt.Errorf` **wraps** the original error, keeping it inspectable. That
+lets you ask what kind of failure it was, however deeply nested:
+
+```go
+var he *faa.HTTPError
+if errors.As(err, &he) && he.IsNotFound() {
+    // the NOTAM is gone; no point retrying
+}
+```
+
+You'll use this in Part 7 to decide whether a Telegram failure is worth
+retrying.
+
+`_` discards a value you don't need: `_, err := f()`.
+
+### Interfaces
+
+An interface is a set of method signatures. Any type with those methods
+satisfies it — **no `implements` keyword**, it's structural:
+
+```go
+type Poster interface {
+    Send(ctx context.Context, req SendRequest) (messageID int64, err error)
+    PinDisclaimerIfAbsent(ctx context.Context) (int64, bool, error)
+}
+```
+
+Both `*telegram.Client` (real HTTP) and `*telegram.DryRunClient` (logs only)
+have those methods, so both are a `Poster`. The activity holds the interface:
+
+```go
+type Activities struct {
+    Telegram telegram.Poster
+}
+```
+
+That single line is why `DRY_RUN=true` works. Nothing in the activity knows or
+cares which one it got. Same trick makes the tests possible — they pass a
+recorder.
+
+Keep interfaces small and define them **where they're used**, not next to the
+implementation. `Poster` lives in `telegram` here only because both
+implementations do too.
+
+### `context.Context`
+
+`ctx` is the first parameter of almost every I/O function in Go. It carries
+cancellation and deadlines: if the caller gives up, `ctx` is cancelled and the
+work stops instead of leaking.
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+defer cancel()
+```
+
+Temporal hands your activity a `ctx` that's cancelled when the activity times
+out. Pass it down to every HTTP call; don't store it in a struct.
+
+**Watch out:** Temporal also has `workflow.Context`, a completely different type.
+Activities take `context.Context`. Workflows take `workflow.Context`. Mixing them
+is a compile error, which is the compiler saving you from a determinism bug.
+
+### `defer`
+
+Runs when the surrounding function returns, whatever path it takes:
+
+```go
+resp, err := hc.Do(req)
+if err != nil {
+    return nil, err
+}
+defer resp.Body.Close()
+```
+
+Used for cleanup that must happen regardless — closing bodies, releasing locks,
+cancelling contexts.
+
+### Slices and maps
+
+```go
+var out []Shape                       // nil slice; appending works fine
+out = append(out, s)                  // append returns a new slice: reassign
+
+m := make(map[string]int64)           // maps must be made before writing
+id, ok := m["new"]                    // comma-ok: ok is false if absent
+```
+
+The comma-ok form is everywhere in this codebase — it's how `postedSteps` in
+Part 7 checks whether a step was already published.
+
+**One Temporal-specific trap:** ranging over a map gives you a *randomised*
+order every time. In workflow code that's non-determinism — two replays could
+take different paths. Sort the keys first, or use a slice.
+
+### Named types and `iota`
+
+You can define a type over an existing one to make code self-documenting:
+
+```go
+type Step string
+
+const (
+    StepNew    Step = "new"
+    StepActive Step = "active"
+)
+```
+
+Now a function taking a `Step` can't be passed an arbitrary string by accident.
+
+`iota` makes numbered constants, which you'll use in Part 6:
+
+```go
+type waitResult int
+
+const (
+    waitTimer    waitResult = iota   // 0
+    waitContinue                     // 1
+    waitDone                         // 2
+)
+```
+
+### Goroutines, channels and `select`
+
+You won't write these directly in workflow code, but Temporal's API deliberately
+mirrors them, so the shapes should look familiar.
+
+A channel carries values between concurrent goroutines. `select` waits on
+several at once and runs whichever is ready first:
+
+```go
+select {
+case msg := <-signals:
+    handle(msg)
+case <-time.After(d):
+    timedOut()
+}
+```
+
+In a workflow you write the same idea as:
+
+```go
+sel := workflow.NewSelector(ctx)
+sel.AddReceive(removedCh, func(c workflow.ReceiveChannel, _ bool) { ... })
+sel.AddFuture(workflow.NewTimer(ctx, d), func(f workflow.Future) { ... })
+sel.Select(ctx)
+```
+
+Same concept, but Temporal controls the ordering so it's reproducible on replay.
+A real `select` picks randomly among ready cases — fine normally, fatal for
+determinism.
+
+### Struct embedding
+
+Writing a type with no field name embeds it, promoting its methods:
+
+```go
+type LifecycleSuite struct {
+    suite.Suite                      // gives s.Equal, s.True, s.Require...
+    testsuite.WorkflowTestSuite      // gives s.NewTestWorkflowEnvironment()
+}
+```
+
+That's why the Part 12 tests call `s.Equal(...)` without declaring it. It's
+composition, not inheritance — there's no overriding.
+
+### Tests
+
+A test is a function starting with `Test` in a `_test.go` file:
+
+```go
+func TestParseCoord(t *testing.T) {
+    got, err := ParseCoord("39.04813392N")
+    if err != nil {
+        t.Fatalf("ParseCoord: %v", err)   // Fatalf stops this test
+    }
+    if math.Abs(got-39.04813392) > 1e-6 {
+        t.Errorf("got %v", got)           // Errorf records and continues
+    }
+}
+```
+
+Table-driven tests with `t.Run` for subtests are idiomatic and used throughout
+`internal/faa` and `internal/geo`. `testdata/` is special: the Go tool ignores
+it when building, so fixtures live there.
+
+### Things that will bite you
+
+- **Unused imports and variables are compile errors**, not warnings. Delete them.
+- **`err` shadowing.** Inside `if x, err := f(); err != nil {}`, that `err` is a
+  new variable scoped to the `if`. Assigning to an outer `err` there won't work.
+- **Appending without reassigning.** `append(s, x)` returns a new slice; ignoring
+  the return does nothing.
+- **Capitalisation controls serialisation.** A lowercase struct field won't make
+  it into Temporal's history.
+
+---
+
 ## Part 1 — Your first activity
 
 Start with the simplest side effect: posting a message.
