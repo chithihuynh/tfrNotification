@@ -184,7 +184,9 @@ func (s *LifecycleSuite) TestWildfireAnnouncesImmediatelyAndStaysOpen() {
 	s.NoError(s.env.GetWorkflowError())
 
 	posts := s.rec.all()
-	s.Require().Len(posts, 2, "expected the announcement and the closing message")
+	s.Require().Len(posts, 2,
+		"expected only the announcement and the closing message: a TFR already "+
+			"in effect when announced has no ACTIVE transition to report")
 
 	s.Contains(posts[0].Text, "New TFR")
 	s.Contains(posts[0].Text, "In effect now")
@@ -363,7 +365,9 @@ func (s *LifecycleSuite) TestResumedWorkflowDoesNotRepostRoot() {
 	s.run(tfr, activities.LifecycleInput{
 		RootMessageID: existingRoot,
 		Announced:     true,
-		PostedSteps:   map[string]int64{string(telegram.StepNew): existingRoot},
+		// It was announced before kickoff, so the ACTIVE transition is still owed.
+		AnnouncedWhilePending: true,
+		PostedSteps:           map[string]int64{string(telegram.StepNew): existingRoot},
 	})
 
 	s.True(s.env.IsWorkflowCompleted())
@@ -385,9 +389,12 @@ func (s *LifecycleSuite) TestPostedStepsAreNotRepeated() {
 	tfr := s.football()
 	s.env.SetStartTime(tfr.Start.Add(-time.Hour))
 
+	// AnnouncedWhilePending is true so that the only thing suppressing the
+	// ACTIVE message is the postedSteps record, which is what this test is about.
 	s.run(tfr, activities.LifecycleInput{
-		RootMessageID: 4242,
-		Announced:     true,
+		RootMessageID:         4242,
+		Announced:             true,
+		AnnouncedWhilePending: true,
 		PostedSteps: map[string]int64{
 			string(telegram.StepNew):    4242,
 			string(telegram.StepActive): 4243,

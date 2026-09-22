@@ -6,8 +6,6 @@ import (
 	"context"
 	"log/slog"
 	"os"
-	"os/signal"
-	"syscall"
 
 	// Embed the timezone database so America/Denver resolves even in a scratch
 	// container with no system tzdata. Message formatting depends on it.
@@ -44,6 +42,11 @@ func run() error {
 	slog.SetDefault(log)
 	for _, w := range warnings {
 		log.Warn(w)
+	}
+
+	// The worker posts, so it needs credentials; fail before doing any work.
+	if err := cfg.RequireTelegram(); err != nil {
+		return err
 	}
 
 	// Fail fast if the timezone database is unavailable: the service would
@@ -138,9 +141,9 @@ func run() error {
 		"filter_mode", cfg.FilterMode,
 		"dry_run", cfg.DryRun)
 
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	return w.Run(stop)
+	// InterruptCh handles SIGINT and SIGTERM and gives Run the
+	// <-chan interface{} it expects.
+	return w.Run(worker.InterruptCh())
 }
 
 func newLogger(level string) *slog.Logger {

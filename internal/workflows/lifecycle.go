@@ -53,6 +53,8 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in activities.LifecycleInput) er
 		postedSteps: copySteps(in.PostedSteps),
 		syncCount:   in.SyncCount,
 		updateCount: in.UpdateCount,
+
+		announcedWhilePending: in.AnnouncedWhilePending,
 	}
 
 	if err := workflow.SetQueryHandler(ctx, activities.QueryState, s.query); err != nil {
@@ -75,14 +77,20 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in activities.LifecycleInput) er
 
 	// --- 1. Announce -------------------------------------------------------
 	if !s.announced {
-		text := telegram.FormatNew(s.snapshot.TFR, workflow.Now(ctx).UTC())
-		id, err := s.post(telegram.StepNew, text, 0)
+		now := workflow.Now(ctx).UTC()
+		// Remember whether there is still a start transition to report. This
+		// has to be captured here, at announcement time, because by the time we
+		// reach step 2 the clock may have moved past the start.
+		s.announcedWhilePending = now.Before(s.snapshot.TFR.Start)
+
+		id, err := s.post(telegram.StepNew, telegram.FormatNew(s.snapshot.TFR, now), 0)
 		if err != nil {
 			return err
 		}
 		s.rootMsgID = id
 		s.announced = true
-		log.Info("announced TFR", "notam_id", s.notamID, "root_message_id", id)
+		log.Info("announced TFR", "notam_id", s.notamID,
+			"root_message_id", id, "pending", s.announcedWhilePending)
 	}
 
 	// --- 2. Wait for the start time ---------------------------------------
@@ -104,7 +112,10 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in activities.LifecycleInput) er
 		// the loop condition rather than assuming we are now active.
 	}
 
-	if !s.posted(telegram.StepActive) && s.snapshot.TFR.IsActiveAt(workflow.Now(ctx).UTC()) {
+	// Only report the transition if there was one to report. A TFR that was
+	// already in effect when announced said "In effect now" in its root message.
+	if s.announcedWhilePending && !s.posted(telegram.StepActive) &&
+		s.snapshot.TFR.IsActiveAt(workflow.Now(ctx).UTC()) {
 		text := telegram.FormatActive(s.snapshot.TFR)
 		if _, err := s.post(telegram.StepActive, text, s.rootMsgID); err != nil {
 			return err
@@ -160,6 +171,9 @@ type lifecycleState struct {
 	snapshot  activities.TFRSnapshot
 	rootMsgID int64
 	announced bool
+	// announcedWhilePending gates the "now ACTIVE" message: it exists only to
+	// report a transition, so a TFR already in effect when announced never gets one.
+	announcedWhilePending bool
 
 	// syncCount resets on ContinueAsNew; it only gates when to restart.
 	syncCount int
@@ -344,6 +358,9 @@ func (s *lifecycleState) continueInput() activities.LifecycleInput {
 		RootMessageID: s.rootMsgID,
 		PostedSteps:   copySteps(s.postedSteps),
 		Announced:     s.announced,
+		// Carried so a restart after the start time does not lose the fact that
+		// there was once a transition still to report.
+		AnnouncedWhilePending: s.announcedWhilePending,
 		// Reset so the next run gets a fresh budget before its own restart.
 		SyncCount: 0,
 		// Carried, never reset: it namespaces amendment idempotency keys.

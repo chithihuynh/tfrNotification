@@ -1,7 +1,5 @@
 # TFR Notifier — Claude Code Prompt
 
-Paste everything below the line into Claude Code.
-
 ---
 
 Build a TFR (Temporary Flight Restriction) notification service in Go that posts to a Telegram channel, orchestrated with Temporal.

@@ -85,29 +85,46 @@ func TestPollIntervalAboveFloorIsKept(t *testing.T) {
 	}
 }
 
-func TestTelegramCredentialsRequiredUnlessDryRun(t *testing.T) {
-	setEnv(t, map[string]string{"DRY_RUN": "false"})
-	if _, _, err := Load(); err == nil {
+func TestRequireTelegram(t *testing.T) {
+	load := func(t *testing.T, env map[string]string) *Config {
+		t.Helper()
+		setEnv(t, env)
+		cfg, _, err := Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		return cfg
+	}
+
+	if err := load(t, map[string]string{"DRY_RUN": "false"}).RequireTelegram(); err == nil {
 		t.Error("want an error when posting is enabled but no token is set")
 	}
 
-	setEnv(t, map[string]string{"DRY_RUN": "false", "TELEGRAM_BOT_TOKEN": "tok"})
-	if _, _, err := Load(); err == nil {
+	if err := load(t, map[string]string{
+		"DRY_RUN": "false", "TELEGRAM_BOT_TOKEN": "tok",
+	}).RequireTelegram(); err == nil {
 		t.Error("want an error when the channel id is missing")
 	}
 
-	setEnv(t, map[string]string{
+	if err := load(t, map[string]string{
 		"DRY_RUN": "false", "TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHANNEL_ID": "-100123",
-	})
-	if _, _, err := Load(); err != nil {
-		t.Errorf("a fully configured environment should load: %v", err)
+	}).RequireTelegram(); err != nil {
+		t.Errorf("a fully configured environment should pass: %v", err)
 	}
 
 	// Dry run needs no credentials at all, which is what makes it useful for
 	// a first local run.
-	setEnv(t, map[string]string{"DRY_RUN": "true"})
-	if _, _, err := Load(); err != nil {
+	if err := load(t, map[string]string{"DRY_RUN": "true"}).RequireTelegram(); err != nil {
 		t.Errorf("dry run should not require Telegram credentials: %v", err)
+	}
+}
+
+// Load itself must never demand Telegram credentials: scheduler-setup only
+// talks to Temporal and has no business needing a bot token.
+func TestLoadDoesNotRequireTelegram(t *testing.T) {
+	setEnv(t, map[string]string{"DRY_RUN": "false"})
+	if _, _, err := Load(); err != nil {
+		t.Errorf("Load should succeed without Telegram credentials: %v", err)
 	}
 }
 

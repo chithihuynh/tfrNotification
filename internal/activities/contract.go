@@ -57,6 +57,12 @@ type LifecycleInput struct {
 	// Announced marks that the "New TFR" message was posted in an earlier run.
 	Announced bool `json:"announced,omitempty"`
 
+	// AnnouncedWhilePending records whether the TFR was still in the future at
+	// the moment it was announced. Only then is there a transition to report:
+	// a TFR already in effect when first seen has already been described as
+	// "In effect now", so a later "now ACTIVE" would say the same thing twice.
+	AnnouncedWhilePending bool `json:"announced_while_pending,omitempty"`
+
 	// SyncCount is the number of sync signals handled in the CURRENT run. It is
 	// reset on ContinueAsNew because its only job is to decide when to restart.
 	SyncCount int `json:"sync_count,omitempty"`

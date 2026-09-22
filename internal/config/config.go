@@ -87,17 +87,26 @@ func Load() (*Config, []string, error) {
 		return nil, warnings, fmt.Errorf("REGION_BUFFER_NM must be >= 0, got %v", c.RegionBufferNM)
 	}
 
-	// Telegram credentials are only required when we actually intend to post.
-	if !c.DryRun {
-		if c.TelegramBotToken == "" {
-			return nil, warnings, fmt.Errorf("TELEGRAM_BOT_TOKEN is required unless DRY_RUN=true")
-		}
-		if c.TelegramChannelID == "" {
-			return nil, warnings, fmt.Errorf("TELEGRAM_CHANNEL_ID is required unless DRY_RUN=true")
-		}
-	}
-
 	return c, warnings, nil
+}
+
+// RequireTelegram checks the credentials needed to actually post.
+//
+// This is deliberately separate from Load: not every binary posts. The
+// scheduler-setup command only talks to Temporal, and demanding a bot token
+// before it will create a schedule would be a pointless obstacle. The worker
+// calls this; the scheduler does not.
+func (c *Config) RequireTelegram() error {
+	if c.DryRun {
+		return nil
+	}
+	if c.TelegramBotToken == "" {
+		return fmt.Errorf("TELEGRAM_BOT_TOKEN is required unless DRY_RUN=true")
+	}
+	if c.TelegramChannelID == "" {
+		return fmt.Errorf("TELEGRAM_CHANNEL_ID is required unless DRY_RUN=true")
+	}
+	return nil
 }
 
 func envOr(key, def string) string {
