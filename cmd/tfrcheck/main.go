@@ -173,11 +173,15 @@ func regionName(r *geo.Region) string {
 	return r.Name()
 }
 
+// truncate shortens s to n characters, counting runes rather than bytes.
+// Slicing a string by byte index can cut through the middle of a multi-byte
+// sequence and emit invalid UTF-8, which renders as a replacement glyph.
 func truncate(s string, n int) string {
-	if len(s) <= n {
+	r := []rune(s)
+	if len(r) <= n {
 		return s
 	}
-	return s[:n-1] + "…"
+	return string(r[:n-1]) + "…"
 }
 
 // unHTML renders Telegram's HTML markup readably on a terminal. The real
