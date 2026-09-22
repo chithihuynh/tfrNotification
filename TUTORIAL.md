@@ -1,0 +1,935 @@
+# Building the TFR Notifier's Temporal layer
+
+You have a working domain layer: it fetches the FAA's TFR feed, parses the XML,
+decides which restrictions touch your region, and formats a Telegram message.
+Run it:
+
+```bash
+go run ./cmd/tfrcheck -v
+```
+
+That command does everything except the part that matters. This tutorial builds
+the part that matters.
+
+**Prerequisites:** comfortable with Go. No Temporal experience assumed.
+
+**Time:** the twelve parts are independent checkpoints. Parts 1–5 give you
+something that runs; 6–9 make it correct; 10–12 make it production-shaped.
+
+---
+
+## Why this problem needs Temporal
+
+Look at what `tfrcheck` cannot do.
+
+A TFR for Saturday's game is issued on Monday. You want four messages: one now,
+one when it goes active on Saturday morning, one if the times change, one when
+it ends. Those are spread across five days.
+
+The obvious approaches all break:
+
+- **A cron job that re-polls.** Now you need a database to remember which TFRs
+  you already announced, which ones you told people went active, and what the
+  times were last time so you can detect a change. You are writing a state
+  machine by hand, in SQL, and every bug is a duplicate message or a silent miss.
+- **`time.Sleep` in a goroutine.** Works until the process restarts. Deploy on
+  Friday and Saturday's message never arrives.
+- **A job queue with a delay.** Better, but a TFR whose start time is amended
+  needs the pending job cancelled and rescheduled, and now you are tracking job
+  ids in a database again.
+
+The shape of the problem is: **a long-lived process, per TFR, that sleeps for
+days, reacts to external events, and survives restarts.** That is what a
+Temporal workflow is.
+
+The trade is that workflow code must be **deterministic**, and that constraint
+drives most of the design decisions below.
+
+---
+
+## Part 0 — Concepts and setup
+
+Four terms, then you can start.
+
+**Activity** — a function that does something to the outside world. HTTP calls,
+database writes, sending a message. Activities can fail and are retried. They
+are ordinary Go functions; nothing is special about them except that Temporal
+records their results.
+
+**Workflow** — a function that decides *which* activities to run and *when*.
+Workflow code does no I/O itself. It is replayed from history after a crash, so
+it must produce the same decisions given the same inputs. That is the
+determinism constraint, and it is the one rule you must internalise.
+
+**Worker** — a process that hosts your workflow and activity code and polls
+Temporal for work to do. Your `cmd/worker` binary.
+
+**Task queue** — a named channel between the server and your workers. Workflows
+and activities are dispatched to a queue; workers subscribe to it.
+
+The key mental model: **Temporal stores an event history, not your variables.**
+When a worker picks up a workflow after a restart, it re-runs your function from
+line one, feeding previously-recorded activity results back in instead of
+re-executing them. Your local variables get rebuilt by that replay. This is why
+`time.Now()` is banned — it would return something different on replay and your
+code would take a different branch than history says it took.
+
+### Setup
+
+```bash
+# Temporal dev server, leave running in its own terminal
+temporal server start-dev
+```
+
+UI at http://localhost:8233. You will use it constantly — it shows the event
+history of every workflow, which is the single best debugging tool here.
+
+Make sure the SDK is available:
+
+```bash
+go get go.temporal.io/sdk@v1.29.1
+```
+
+> If you ran `go mod tidy` after stripping the Temporal code, it removed those
+> dependencies. The `go get` above puts them back.
+
+Create the two packages you will fill in:
+
+```bash
+mkdir -p internal/activities internal/workflows
+```
+
+---
+
+## Part 1 — Your first activity
+
+Start with the simplest side effect: posting a message.
+
+Create `internal/activities/activities.go`:
+
+```go
+package activities
+
+import (
+    "context"
+
+    "github.com/chithihuynh/tfrNotification/internal/telegram"
+)
+
+// Activities carries the dependencies every activity method needs. Making
+// activities methods on a struct rather than free functions is how you inject
+// clients without package-level globals.
+type Activities struct {
+    Telegram telegram.Poster
+}
+
+type PostMessageInput struct {
+    Text    string `json:"text"`
+    ReplyTo int64  `json:"reply_to"`
+}
+
+type PostMessageOutput struct {
+    MessageID int64 `json:"message_id"`
+}
+
+func (a *Activities) PostMessage(ctx context.Context, in PostMessageInput) (*PostMessageOutput, error) {
+    id, err := a.Telegram.Send(ctx, telegram.SendRequest{
+        Text:    in.Text,
+        ReplyTo: in.ReplyTo,
+    })
+    if err != nil {
+        return nil, err
+    }
+    return &PostMessageOutput{MessageID: id}, nil
+}
+```
+
+Three things to notice:
+
+1. **Inputs and outputs are structs with JSON tags.** Temporal serialises them.
+   A struct means you can add a field later without breaking running workflows;
+   positional arguments cannot be extended safely.
+2. **It takes a `context.Context` first.** Temporal passes one that is cancelled
+   if the activity times out.
+3. **It returns an error.** Returning an error makes Temporal retry according to
+   the retry policy. This is your entire failure-handling story.
+
+### Exercise
+
+Add a second activity, `FetchAndFilterTFRs`, with no input, returning the
+matches. You already have every piece — look at how `cmd/tfrcheck` calls
+`client.FetchList` and `f.Apply`.
+
+The output type needs some thought. You cannot return `*filter.Result` directly
+in a useful way, because the workflow will need to compare TFRs across polls.
+Define:
+
+```go
+type TFRSnapshot struct {
+    TFR         *faa.TFR `json:"tfr"`
+    Fingerprint string   `json:"fingerprint"`
+}
+```
+
+`faa.TFR.Fingerprint()` already exists — it hashes the times, altitudes and
+geometry. Carrying it alongside the TFR means a later comparison is a string
+compare instead of a deep structural diff.
+
+---
+
+## Part 2 — Your first workflow
+
+Create `internal/workflows/lifecycle.go`:
+
+```go
+package workflows
+
+import (
+    "time"
+
+    "go.temporal.io/sdk/workflow"
+
+    "github.com/chithihuynh/tfrNotification/internal/activities"
+    "github.com/chithihuynh/tfrNotification/internal/telegram"
+)
+
+type LifecycleInput struct {
+    NotamID  string                 `json:"notam_id"`
+    Snapshot activities.TFRSnapshot `json:"snapshot"`
+}
+
+func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
+    actx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+        StartToCloseTimeout: 2 * time.Minute,
+    })
+
+    text := telegram.FormatNew(in.Snapshot.TFR, workflow.Now(ctx).UTC())
+
+    var out activities.PostMessageOutput
+    err := workflow.ExecuteActivity(actx, "PostMessage", activities.PostMessageInput{
+        Text: text,
+    }).Get(ctx, &out)
+    if err != nil {
+        return err
+    }
+
+    workflow.GetLogger(ctx).Info("announced", "message_id", out.MessageID)
+    return nil
+}
+```
+
+Note `workflow.Context`, not `context.Context` — a different type entirely. It
+carries the workflow's deterministic clock and scheduler.
+
+`ExecuteActivity` returns a `Future`. Calling `.Get` blocks the workflow until
+the activity completes. "Blocks" here does not mean a thread is parked for five
+days — if the workflow is waiting, the worker can evict it from memory entirely
+and reconstruct it later.
+
+`StartToCloseTimeout` is mandatory. Temporal refuses to run an activity without
+one, because an activity with no timeout that hangs would block forever.
+
+### The determinism rule, concretely
+
+Inside workflow code:
+
+| Never | Instead |
+|---|---|
+| `time.Now()` | `workflow.Now(ctx)` |
+| `time.Sleep()` | `workflow.Sleep(ctx, d)` |
+| `rand.Int()` | `workflow.SideEffect` |
+| `uuid.New()` | `workflow.SideEffect` |
+| `http.Get()` | an activity |
+| reading a file | an activity |
+| `go func(){}` | `workflow.Go(ctx, ...)` |
+| `select` over channels | `workflow.NewSelector(ctx)` |
+
+Ranging over a Go map in workflow code is also a hazard — map iteration order is
+randomised, so two replays can take different paths. Sort the keys first.
+
+---
+
+## Part 3 — The worker
+
+Create `cmd/worker/main.go`. It needs to build the same dependencies
+`tfrcheck` does, then register and run.
+
+```go
+c, err := client.Dial(client.Options{
+    HostPort:  cfg.TemporalHostPort,
+    Namespace: cfg.TemporalNamespace,
+})
+if err != nil {
+    return err
+}
+defer c.Close()
+
+acts := &activities.Activities{ /* ... your deps ... */ }
+
+w := worker.New(c, cfg.TemporalTaskQueue, worker.Options{})
+
+w.RegisterWorkflowWithOptions(workflows.TFRLifecycleWorkflow,
+    workflow.RegisterOptions{Name: "TFRLifecycleWorkflow"})
+w.RegisterActivityWithOptions(acts.PostMessage,
+    activity.RegisterOptions{Name: "PostMessage"})
+
+return w.Run(worker.InterruptCh())
+```
+
+**Register by explicit name.** The default is the Go function name, which means
+renaming a Go function silently orphans every running workflow that referenced
+the old name. Those names are wire format. Put them in constants:
+
+```go
+const (
+    LifecycleWorkflowType = "TFRLifecycleWorkflow"
+    PostMessageName       = "PostMessage"
+)
+```
+
+### Checkpoint
+
+Start the worker, then from another terminal:
+
+```bash
+temporal workflow start \
+  --task-queue tfr-notifier \
+  --type TFRLifecycleWorkflow \
+  --workflow-id test-1 \
+  --input '{"notam_id":"6/0000","snapshot":{"tfr":{"notam_id":"6/0000","type":"HAZARDS","cfr":"91.137","city":"Boulder","state":"CO","start":"2026-01-01T00:00:00Z","areas":[{"name":"A","lower":{"value":0,"ref":"AGL"},"upper":{"value":3000,"ref":"AGL"},"shapes":[{"kind":"circle","center":[-105.27,40.01],"radius_nm":3}]}]},"fingerprint":"test"}}'
+```
+
+Run with `DRY_RUN=true` so nothing tries to reach Telegram. You should see the
+formatted message in the worker log.
+
+Now open http://localhost:8233 and look at the event history. You will see
+`WorkflowExecutionStarted`, `ActivityTaskScheduled`, `ActivityTaskCompleted`,
+`WorkflowExecutionCompleted`. **That list is the durable state.** Get used to
+reading it; when something behaves oddly, the history tells you exactly what the
+workflow actually decided.
+
+---
+
+## Part 4 — Durable timers
+
+A TFR starts in the future. Post "now ACTIVE" when it does.
+
+```go
+if workflow.Now(ctx).Before(in.Snapshot.TFR.Start) {
+    if err := workflow.Sleep(ctx, in.Snapshot.TFR.Start.Sub(workflow.Now(ctx))); err != nil {
+        return err
+    }
+}
+// ... post the ACTIVE message
+```
+
+`workflow.Sleep` for five days is genuinely free. The worker does not hold the
+workflow in memory; Temporal records a timer and wakes it when it fires. You can
+shut every worker down for the whole five days, start one back up, and the
+message still goes out.
+
+This is the single most useful thing Temporal gives you, and it is one line.
+
+### Exercise
+
+Handle the TFR that is *already* active when you first see it — a wildfire that
+has been burning for a week. It should get the announcement, but not a separate
+"now ACTIVE" message, because the announcement already said "In effect now".
+
+**This is where I got it wrong.** My first version was:
+
+```go
+if !posted(StepActive) && tfr.IsActiveAt(workflow.Now(ctx)) {
+    post(StepActive)   // WRONG
+}
+```
+
+which posts ACTIVE for any TFR that is currently active, including one that was
+already active before we ever saw it. Real output from that bug:
+
+```
+🔥 New TFR — Front Range ... Status: In effect now (since Mon Sep 14, 6:00 AM MDT)
+🟢 TFR now ACTIVE — Pagosa Springs, CO          <- says the same thing twice
+```
+
+The fix is to record, *at announcement time*, whether there was still a
+transition coming:
+
+```go
+announcedWhilePending := workflow.Now(ctx).Before(tfr.Start)
+```
+
+and gate the ACTIVE message on that. Capturing it later does not work, because
+by then the clock has moved past the start.
+
+---
+
+## Part 5 — Signals
+
+A TFR can be cancelled. The FAA does not announce cancellations; the NOTAM just
+stops appearing in the list. Something outside the workflow needs to tell it.
+
+That is a **signal**: an asynchronous message delivered to a running workflow,
+recorded durably in its history.
+
+```go
+const SignalRemoved = "tfr-removed"
+
+type RemovedSignal struct {
+    Reason string `json:"reason"`
+}
+
+// inside the workflow
+removedCh := workflow.GetSignalChannel(ctx, SignalRemoved)
+
+var sig RemovedSignal
+removedCh.Receive(ctx, &sig)   // blocks until a signal arrives
+```
+
+Send one:
+
+```bash
+temporal workflow signal --workflow-id test-1 \
+  --name tfr-removed --input '{"reason":"gone from the list"}'
+```
+
+### Racing a timer against a signal
+
+Blocking on the signal is not what you want — you need *whichever comes first*,
+the expiry timer or a cancellation. In plain Go that is `select`. In workflow
+code it is `workflow.Selector`:
+
+```go
+timerCtx, cancelTimer := workflow.WithCancel(ctx)
+defer cancelTimer()
+
+sel := workflow.NewSelector(ctx)
+
+var timerFired, gotRemoved bool
+
+sel.AddFuture(workflow.NewTimer(timerCtx, until), func(f workflow.Future) {
+    // A cancelled timer also resolves this future, with an error.
+    // Only a real expiry counts.
+    if f.Get(timerCtx, nil) == nil {
+        timerFired = true
+    }
+})
+sel.AddReceive(removedCh, func(c workflow.ReceiveChannel, _ bool) {
+    c.Receive(ctx, &sig)
+    gotRemoved = true
+})
+
+sel.Select(ctx)   // blocks until exactly one branch fires
+```
+
+Cancel the timer once you are done with it. An abandoned timer stays armed in
+history, and if you loop you will accumulate them.
+
+### Exercise
+
+Wire up: wait for the expiry timer *or* a removal signal. On the timer, post
+"TFR ended". On the signal, post "TFR cancelled".
+
+Then handle the wildfire case: **no end time at all**. `faa.TFR.HasEnd()`
+returns false for a NOTAM with no `dateExpire` — it runs "until further notice".
+Such a workflow must arm no timer at all and wait only on the signal, staying
+open for weeks.
+
+---
+
+## Part 6 — The bug that ate my "ended" message
+
+Now add a third branch: a `tfr-sync` signal that carries an updated TFR.
+
+Here is the shape I wrote first, and it is wrong:
+
+```go
+func (s *state) waitUntil(...) (done bool, err error) {
+    // ... selector over timer, removed, sync ...
+    if gotRemoved { post cancelled; return true, nil }
+    if gotSync    { handle update;  return false, nil }
+    return false, nil   // timer fired
+}
+
+// caller:
+done, err := s.waitUntil(endTime, ...)
+if err != nil || done { return err }
+post(StepEnded)       // <- reached whenever waitUntil returns done == false
+```
+
+A routine sync signal returns `done == false`, falls through, and posts **"TFR
+ended"** — immediately, on the first poll after the workflow starts. Every TFR
+would be announced and then declared over within five minutes.
+
+The cause is a two-valued return describing a three-valued outcome. The fix is
+to name the third state:
+
+```go
+type waitResult int
+
+const (
+    waitTimer    waitResult = iota // the deadline arrived
+    waitContinue                   // a signal was handled; wait again
+    waitDone                       // the workflow is finished
+)
+```
+
+Now the caller cannot conflate "keep waiting" with "the deadline passed":
+
+```go
+switch res {
+case waitDone:     return nil
+case waitContinue: continue
+}
+// only waitTimer reaches here
+post(StepEnded)
+```
+
+**The lesson generalises.** Workflows are loops over a selector, and a selector
+has one branch per thing that can happen. If your return type has fewer states
+than your selector has branches, you have collapsed two outcomes into one. Count
+them.
+
+### Exercise
+
+Restructure your wait into a `waitResult`-returning function and add the sync
+branch. On a sync whose fingerprint differs, post an update and loop; on one
+whose fingerprint matches, post nothing and loop.
+
+That last case matters more than it sounds — see Part 8.
+
+---
+
+## Part 7 — Idempotency
+
+Activities are **at-least-once**. An activity that posts a message, succeeds,
+and then has its result lost to a network blip will be retried — and post twice.
+
+Two layers, protecting different things.
+
+**Durable, in workflow state:** record each step's message id.
+
+```go
+type lifecycleState struct {
+    postedSteps map[string]int64   // step name -> Telegram message id
+}
+
+func (s *lifecycleState) post(step telegram.Step, text string, replyTo int64) (int64, error) {
+    if id, ok := s.postedSteps[string(step)]; ok {
+        return id, nil     // already posted; never ask again
+    }
+    // ... ExecuteActivity ...
+    s.postedSteps[string(step)] = out.MessageID
+    return out.MessageID, nil
+}
+```
+
+This map is rebuilt correctly on replay, because the activity results that
+populated it are in history. It is the real guarantee.
+
+**Best-effort, in the activity:** an in-process map from an idempotency key to a
+message id, which absorbs retries within one worker's lifetime. `telegram.Client`
+already has this — pass it `IdempotencyKey: workflowID + ":" + step`.
+
+Use the **workflow id**, not the run id. Part 11 explains why.
+
+Be honest about the gap: if the worker dies after Telegram accepted the message
+but before the result reached the workflow, you get a duplicate. Closing that
+needs an external store. For a notification feed it is not worth it — but know
+that it is there rather than believing you solved it.
+
+### Threading
+
+Store the first message's id as the thread root and reply to it:
+
+```go
+rootID, _ := s.post(telegram.StepNew, text, 0)
+// every follow-up:
+s.post(telegram.StepActive, activeText, rootID)
+```
+
+`rootID` lives in workflow state, so it survives worker restarts. And because
+`telegram.Client` falls back to an unthreaded post when the root has been
+deleted, a deleted root costs you the thread, not the notification.
+
+---
+
+## Part 8 — The poller, and dedupe without a race
+
+Now the other workflow. Every five minutes: fetch, filter, and make sure each
+match has a lifecycle workflow.
+
+The obvious implementation has a race:
+
+```go
+// DON'T
+if !workflowIsRunning(id) {
+    startWorkflow(id)
+}
+```
+
+Two polls overlapping, or a poll retrying, and you start two workflows for one
+TFR. You could catch `WorkflowExecutionAlreadyStarted`, but there is something
+better.
+
+**Workflow ids are unique across running executions.** That is a server-side
+guarantee, not something you enforce. Derive the id from the NOTAM id:
+
+```go
+func LifecycleWorkflowID(notamID string) string {
+    return "tfr-" + faa.NormalizedID(notamID)   // 6/4614 -> tfr-6_4614
+}
+```
+
+Then use `SignalWithStartWorkflow`, which starts the workflow if no run with
+that id is open, and delivers the signal either way — atomically:
+
+```go
+run, err := a.Temporal.SignalWithStartWorkflow(
+    ctx,
+    wfID,
+    SignalSync, in.Snapshot,       // the signal
+    opts,
+    LifecycleWorkflowType,          // the workflow, if it needs starting
+    LifecycleInput{...},
+)
+```
+
+This is the neatest thing in the whole design, so it is worth spelling out what
+it buys. One call gives you:
+
+- **dedupe** — the id already exists, so no second workflow
+- **change detection** — the signal carries the current fingerprint
+- **delivery** — a running workflow gets the update
+
+There is no "is it running?" check to race against, and no separate code path
+for "new" versus "existing".
+
+The cost is that a *freshly started* workflow immediately receives a sync signal
+identical to its own input. Rather than special-casing it, drain pending syncs at
+startup and treat any sync whose fingerprint matches as a no-op:
+
+```go
+func (s *lifecycleState) drainSyncs(syncCh workflow.ReceiveChannel) {
+    for {
+        var snap activities.TFRSnapshot
+        if !syncCh.ReceiveAsync(&snap) {   // non-blocking
+            return
+        }
+        if snap.TFR != nil && snap.Fingerprint != s.snapshot.Fingerprint {
+            s.snapshot = snap
+        }
+    }
+}
+```
+
+So "modified" is just "a sync whose fingerprint differs". One mechanism, three
+jobs.
+
+### Detecting removals
+
+The poller runs from a Schedule, so each run is a fresh execution with no memory.
+To find TFRs that vanished, ask Temporal which lifecycle workflows are running:
+
+```go
+resp, err := a.Temporal.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
+    Namespace: a.Cfg.TemporalNamespace,
+    Query:     `WorkflowType = "TFRLifecycleWorkflow" AND ExecutionStatus = "Running"`,
+})
+```
+
+Signal any whose NOTAM is absent from the current list.
+
+Visibility is **eventually consistent** — a workflow may not appear immediately
+after starting. That is fine here: a TFR that briefly fails to show up gets
+signalled on the next poll. Design for the delay rather than assuming freshness.
+
+### Exercise
+
+Write `PollerWorkflow`. Keep it simple: one activity to fetch and filter, one
+`EnsureLifecycle` per match, one reconciliation call.
+
+Make a per-TFR failure **soft** — log it, record it in the output, and carry on.
+One malformed NOTAM must not stop the other nine from being tracked:
+
+```go
+if err != nil {
+    log.Error("could not ensure lifecycle", "notam_id", m.TFR.NotamID, "error", err)
+    out.SoftErrors = append(out.SoftErrors, ...)
+    continue
+}
+```
+
+---
+
+## Part 9 — The determinism trap
+
+Here is a decision that looks obviously safe and is not.
+
+When a TFR is amended, re-check whether it still overlaps your region. That
+check is a pure function: no I/O, no clock, no randomness. So call it inline?
+
+```go
+// looks fine. is a bug.
+if !region.OverlapsTFR(newTFR) {
+    post("no longer affects the Front Range")
+    return nil
+}
+```
+
+**The region comes from a file read at worker start.** Edit
+`configs/front_range.geojson`, redeploy, and a workflow that started last week
+replays with a *different polygon* than it originally used. It takes a branch
+history says it did not take, and Temporal fails the workflow with a
+non-determinism error.
+
+Purity is not the test. The test is: **could this produce a different answer on
+replay than it did originally?** Anything reading configuration, embedded data,
+or package-level state that varies between deployments can.
+
+The fix is to run it as an activity, so the result is recorded in history:
+
+```go
+var out activities.CheckRegionOutput
+err := workflow.ExecuteActivity(s.actx, activities.CheckRegionName,
+    activities.CheckRegionInput{TFR: s.snapshot.TFR}).Get(s.ctx, &out)
+```
+
+There is a real exception, and knowing it sharpens the rule. `telegram.RegionLabel`
+is also package state set at startup, and it *is* read from workflow code — but
+it only affects message **text**, never a branch. Temporal compares the sequence
+of commands, not activity arguments. Changing it cannot cause a replay to
+diverge.
+
+So: **config that steers control flow belongs in an activity. Config that only
+shapes an activity's payload can be read inline.** Be sure which one you have.
+
+---
+
+## Part 10 — Schedules
+
+Do not write a `for { sleep(5m) }` poller. Use a Schedule: the cadence becomes
+operator-visible and adjustable without a deploy, and each run is independently
+retryable.
+
+```go
+_, err = c.ScheduleClient().Create(ctx, client.ScheduleOptions{
+    ID: "tfr-poller-schedule",
+    Spec: client.ScheduleSpec{
+        Intervals: []client.ScheduleIntervalSpec{{Every: cfg.PollInterval}},
+        Jitter:    30 * time.Second,
+    },
+    Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_SKIP,
+    Action: &client.ScheduleWorkflowAction{
+        ID:        "tfr-poll",
+        Workflow:  PollerWorkflowType,
+        TaskQueue: cfg.TemporalTaskQueue,
+        Args:      []any{activities.PollerInput{...}},
+    },
+})
+```
+
+`SKIP` means a slow poll delays the next rather than running two concurrently —
+which would double-fetch the FAA list. `Jitter` keeps you off the exact minute
+boundary that every other five-minute cron on earth fires at.
+
+Build this as `cmd/scheduler-setup`. **Do not make it require a Telegram token** —
+it only talks to Temporal. I made that mistake; the fix was splitting credential
+validation out of `config.Load` into `cfg.RequireTelegram()`, called only by the
+worker. A setup tool that demands unrelated credentials is an obstacle.
+
+Handle "already exists" by updating rather than failing, so re-running after a
+config change is safe.
+
+---
+
+## Part 11 — ContinueAsNew
+
+A wildfire TFR amended daily for three months accumulates event history
+indefinitely. History is capped, and a huge one slows replay.
+
+`ContinueAsNew` atomically completes the current run and starts a fresh one with
+the same workflow id and an empty history:
+
+```go
+if s.syncCount >= continueAsNewAfterSyncs {
+    return workflow.NewContinueAsNewError(ctx, LifecycleWorkflowType, s.continueInput())
+}
+```
+
+Everything you need must be carried in the new input — the new run starts with
+no memory. For us: the thread root id, `postedSteps`, and whether we announced.
+
+### The counter bug
+
+I had two counters and reset both:
+
+```go
+SyncCount:   0,                  // correct: gates when to restart
+UpdateCount: 0,                  // WRONG
+```
+
+`updateCount` numbers the per-amendment idempotency keys — `updated-1`,
+`updated-2`. Reset it, and run two mints `updated-1` again, finds it already in
+`postedSteps`, and **silently suppresses a real amendment**. No error, no log; a
+message just never arrives.
+
+Ask of every piece of carried state: *is this scoped to the run, or to the
+workflow?* Run-scoped state resets. Workflow-scoped state must not.
+
+This is also why idempotency keys use the workflow id rather than the run id —
+the run id changes on every ContinueAsNew.
+
+---
+
+## Part 12 — Testing, and time travel
+
+The best part. `testsuite` runs workflows with a **simulated clock**, so a
+five-day wait takes microseconds.
+
+```go
+type LifecycleSuite struct {
+    suite.Suite
+    testsuite.WorkflowTestSuite
+    env *testsuite.TestWorkflowEnvironment
+}
+
+func (s *LifecycleSuite) SetupTest() {
+    s.env = s.NewTestWorkflowEnvironment()
+    s.env.RegisterWorkflowWithOptions(TFRLifecycleWorkflow,
+        workflow.RegisterOptions{Name: activities.LifecycleWorkflowType})
+
+    s.env.RegisterActivityWithOptions(
+        func(_ context.Context, in activities.PostMessageInput) (*activities.PostMessageOutput, error) {
+            return s.rec.record(in), nil
+        },
+        activity.RegisterOptions{Name: activities.PostMessageName})
+}
+```
+
+**Register stub activities as real functions rather than using testify mocks.**
+The compiler then checks your signatures, and the workflow exercises the same
+serialisation path it would in production. Mock-by-name defers both to runtime.
+
+`SetStartTime` controls where the simulated clock begins, and
+`RegisterDelayedCallback` runs an assertion or fires a signal at a chosen offset:
+
+```go
+func (s *LifecycleSuite) TestFootballTimingAndOrder() {
+    tfr := s.football()
+    startClock := tfr.Start.Add(-5 * 24 * time.Hour)
+    s.env.SetStartTime(startClock)
+
+    // A minute before kickoff: only the announcement exists.
+    s.env.RegisterDelayedCallback(func() {
+        s.Equal(1, len(s.rec.all()))
+    }, tfr.Start.Sub(startClock)-time.Minute)
+
+    // A minute after: ACTIVE has been posted, ENDED has not.
+    s.env.RegisterDelayedCallback(func() {
+        s.Equal(1, s.rec.countContaining("TFR now ACTIVE"))
+        s.Zero(s.rec.countContaining("TFR ended"))
+    }, tfr.Start.Sub(startClock)+time.Minute)
+
+    s.env.ExecuteWorkflow(...)
+
+    texts := s.rec.texts()
+    s.Contains(texts[0], "New TFR")
+    s.Contains(texts[1], "TFR now ACTIVE")
+    s.Contains(texts[2], "TFR ended")
+}
+```
+
+That asserts ordering *and* timing across five simulated days, in about a
+millisecond.
+
+### Testing "it stays open forever"
+
+The wildfire workflow should never complete on its own. Asserting a negative is
+awkward — do not rely on a test timeout. Prove **liveness** instead: skip three
+weeks, then signal it. If it responds, it was alive.
+
+```go
+s.env.RegisterDelayedCallback(func() {
+    s.Equal(1, len(s.rec.all()), "should post nothing after its announcement")
+}, 14*24*time.Hour)
+
+s.env.RegisterDelayedCallback(func() {
+    s.env.SignalWorkflow(activities.SignalRemoved, activities.RemovedSignal{Reason: "gone"})
+}, 21*24*time.Hour)
+
+s.env.ExecuteWorkflow(...)
+s.True(s.env.IsWorkflowCompleted())   // completed only because of the day-21 signal
+```
+
+### Tests worth writing
+
+- new → active → ended, asserting order and simulated times
+- already-active TFR: announced, but **no** separate ACTIVE message
+- three identical polls: one announcement, no updates
+- removal before the start: "cancelled", never "active"
+- removal after the end: "ended", not "cancelled"
+- a modification: update posted as a reply to the root
+- a resumed workflow with `postedSteps` pre-populated: no re-announcement
+- a postponed start: does not go active at the original time
+
+Every one of those corresponds to a bug that is easy to write.
+
+---
+
+## What to do when it breaks
+
+**Non-determinism error.** You changed workflow code while an execution was in
+flight, or you read something that varies. Open the history in the UI and
+compare what it recorded against what your code now decides.
+
+**Workflow stuck.** Check the UI for a pending activity. Usually a missing
+`StartToCloseTimeout`, or a worker not polling the right task queue.
+
+**Activity retrying forever.** Your retry policy has unlimited attempts and the
+error is permanent. Classify it:
+
+```go
+return temporal.NewNonRetryableApplicationError(msg, "TelegramPermanentError", err)
+```
+
+and list that type in `NonRetryableErrorTypes`. A bad token will never succeed;
+retrying it into the ground just hides the problem.
+
+**Signal seems lost.** Signals go to a *running* execution. If the workflow
+completed first, the signal is dropped. Check whether it was still running.
+
+---
+
+## Stretch work
+
+1. **A query handler.** `workflow.SetQueryHandler` lets you inspect live state
+   without touching history — `temporal workflow query --type tfr-state`.
+2. **Heartbeats** on the fetch activity, so a hung HTTP call is detected early
+   rather than at `StartToCloseTimeout`.
+3. **A replay test.** `worker.WorkflowReplayer` runs a real exported history
+   against your current code — the sharpest way to catch a determinism
+   regression in CI.
+4. **Child workflows.** Ask why the poller does *not* use them. (Hint: the
+   lifecycle outlives the poll. You would need `ParentClosePolicy: ABANDON`, and
+   then dedupe across poll runs gets harder — `SignalWithStart` avoids all of it.)
+5. **Rate limiting.** `worker.Options.TaskQueueActivitiesPerSecond` if the FAA
+   ever objects to your traffic.
+
+---
+
+## The short version
+
+- Workflows decide; activities act. All I/O in activities.
+- Determinism is the constraint everything else follows from. The test is not
+  "is this pure?" but "could a replay get a different answer?"
+- `workflow.Sleep` for five days is free and survives restarts.
+- Derive workflow ids from domain ids and let uniqueness do your dedupe.
+- `SignalWithStart` gives dedupe, change detection and delivery in one atomic call.
+- Record what you have already done in workflow state; activities are at-least-once.
+- Distinguish run-scoped state from workflow-scoped state before ContinueAsNew.
+- Test with a simulated clock. Assert liveness, not timeouts.
+
+The reference implementation is on the `tfrBase` branch if you get stuck —
+though the bugs in Parts 4, 6, 9 and 11 are all ones I actually shipped into
+that branch and had to fix, so reaching them yourself is the point.
