@@ -67,6 +67,76 @@ Temporal for work to do. Your `cmd/worker` binary.
 **Task queue** — a named channel between the server and your workers. Workflows
 and activities are dispatched to a queue; workers subscribe to it.
 
+### The server is not the worker
+
+This trips up nearly everyone, so be clear on it before going further. They are
+two separate processes, in two separate terminals, and one of them is yours.
+
+```
+┌──────────────────────────┐         ┌───────────────────────────┐
+│  temporal server         │         │  cmd/worker               │
+│  start-dev               │◄───────►│  (the code YOU write)     │
+│                          │  gRPC   │                           │
+│  • event histories       │  :7233  │  TFRLifecycleWorkflow     │
+│  • timers                │         │  PostMessage activity     │
+│  • task queues           │         │  ...                      │
+└──────────────────────────┘         └───────────────────────────┘
+      stores state                       runs your functions
+   (like a database)                   (like your app server)
+```
+
+`temporal server start-dev` starts **only the server**. Think of it as starting
+Postgres: it stores state and hands out work, but it has no idea your Go project
+exists and it never runs a line of your code.
+
+A **worker** is your own binary. It dials the server, announces "I handle the
+`tfr-notifier` task queue", and from then on executes whatever workflow and
+activity functions get dispatched to it. When it starts you'll see:
+
+```json
+{"msg":"Started Worker","TaskQueue":"tfr-notifier","WorkerID":"54718@laptop@"}
+```
+
+### Why this separation is the whole point
+
+Here is the thing worth actually trying once you finish Part 3.
+
+**You can start a workflow with no worker running.** The server accepts it,
+writes `WorkflowExecutionStarted` into history, and puts a task on the queue.
+Then nothing happens — the task waits. Start a worker an hour later and the
+workflow runs as though nothing was wrong.
+
+That is not a quirk, it is the durability model:
+
+- the **server** holds all the state
+- **workers are stateless and disposable**
+
+So you can kill every worker, deploy new code, and bring them back, and
+in-flight workflows resume mid-sleep. It is also why a five-day
+`workflow.Sleep` costs nothing: no process is parked for five days, the server
+simply has a timer and there is no task for any worker to pick up until it fires.
+
+Try this after Part 3 — it makes the model concrete:
+
+1. start a workflow, let the worker begin it
+2. Ctrl+C the worker
+3. watch the workflow sit in the UI as **Running** with a pending task
+4. restart the worker and watch it carry on
+
+### Where the pieces live in this project
+
+| Piece | What it is | Where |
+|---|---|---|
+| Server | `temporal server start-dev` | its own terminal |
+| Web UI | http://localhost:8233 | browser |
+| Worker | a Go binary you write | `cmd/worker` (Part 3) |
+| Scheduler setup | a one-shot Go binary | `cmd/scheduler-setup` (Part 10) |
+| CLI | `temporal workflow ...` | talks to the server, not the worker |
+
+The `temporal` CLI always talks to the **server**. Starting a workflow from the
+CLI does not require a worker to be up — it only requires one eventually, for
+anything to actually happen.
+
 The key mental model: **Temporal stores an event history, not your variables.**
 When a worker picks up a workflow after a restart, it re-runs your function from
 line one, feeding previously-recorded activity results back in instead of
