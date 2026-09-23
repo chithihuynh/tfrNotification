@@ -977,24 +977,85 @@ Three things to notice:
 
 ### Exercise
 
-Add a second activity, `FetchAndFilterTFRs`, with no input, returning the
-matches. You already have every piece — look at how `cmd/tfrcheck` calls
-`client.FetchList` and `f.Apply`.
+Write the activity that answers *"what TFRs matter right now?"* — the poller's
+eyes. It is an **activity** because it makes HTTP calls, and all I/O lives in
+activities.
 
-The output type needs some thought. You cannot return `*filter.Result` directly
-in a useful way, because the workflow will need to compare TFRs across polls.
-Define:
+You have already written this logic. It is the three steps `cmd/tfrcheck` does:
+fetch the list, filter it, report the matches. The exercise is moving it into an
+activity and deciding what to return.
+
+**Step 1 — move the dependencies onto the receiver.**
+
+In `cmd/tfrcheck` they are local variables inside `run()`:
+
+```go
+client := faa.NewClient()
+cache  := faa.NewDetailCache(client, faa.DefaultCacheTTL)
+f, _   := filter.New(cfg.FilterMode, region, cache)
+```
+
+They are long-lived, so by the receiver/parameter rule they become fields:
+
+```go
+type Activities struct {
+    Telegram telegram.Poster
+    FAA      *faa.Client
+    Filter   *filter.Filter
+}
+```
+
+**Step 2 — define the output.**
 
 ```go
 type TFRSnapshot struct {
     TFR         *faa.TFR `json:"tfr"`
     Fingerprint string   `json:"fingerprint"`
 }
+
+type FetchAndFilterOutput struct {
+    Matches  []TFRSnapshot `json:"matches"`
+    SeenIDs  []string      `json:"seen_ids"`
+    ListSize int           `json:"list_size"`
+}
 ```
 
-`faa.TFR.Fingerprint()` already exists — it hashes the times, altitudes and
-geometry. Carrying it alongside the TFR means a later comparison is a string
-compare instead of a deep structural diff.
+Two parts of that are not obvious.
+
+*Why a fingerprint rather than just the TFR?* Because the poller runs every five
+minutes and something has to answer "is this the same TFR I saw last time?":
+
+```
+10:00  poll → TFR 6/5678, 5 NM radius
+10:05  poll → TFR 6/5678, 5 NM radius     ← unchanged, say nothing
+10:10  poll → TFR 6/5678, 12 NM radius    ← amended, post an update
+```
+
+Comparing two `*faa.TFR` values deeply means walking nested slices of shapes and
+comparing floats — fiddly and easy to get subtly wrong. `faa.TFR.Fingerprint()`
+already hashes the parts a subscriber would care about (times, altitudes,
+geometry) into a short string, so the comparison collapses to:
+
+```go
+if incoming.Fingerprint != current.Fingerprint { /* amended */ }
+```
+
+`TFRSnapshot` bundles the two so the hash travels with the TFR — through
+activity returns, through signals, into workflow state.
+
+*Why `SeenIDs` as well as `Matches`?* It is every NOTAM id in the list, matched
+or not. The FAA never announces a cancellation — a NOTAM simply stops appearing.
+So "present in the list" is the only cancellation signal there is, and Part 8
+needs the full set to spot what vanished. `filter.Result` already gives you
+both fields.
+
+**Step 3 — write the body.** It is nearly a copy of `run()` in `cmd/tfrcheck`,
+minus the printing, plus converting `res.Matches` into `[]TFRSnapshot`.
+
+**Step 4 — verify it.** Extend your test file: build a `faa.Client`, a
+`faa.DetailCache` and a `filter.Filter` the way `cmd/tfrcheck` does, call the
+activity, and print what comes back. That hits the live FAA endpoint, so it is a
+slow test — fine for now.
 
 ---
 
