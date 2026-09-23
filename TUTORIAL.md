@@ -11,6 +11,70 @@ go run ./cmd/tfrcheck -v
 That command does everything except the part that matters. This tutorial builds
 the part that matters.
 
+## Contents
+
+**Background** — read once before starting
+
+- [Why this problem needs Temporal](#why-this-problem-needs-temporal)
+- [Part 0 — Concepts and setup](#part-0--concepts-and-setup)
+  - [The server is not the worker](#the-server-is-not-the-worker)
+  - [Why this separation is the whole point](#why-this-separation-is-the-whole-point)
+  - [Where the pieces live in this project](#where-the-pieces-live-in-this-project)
+  - [Setup](#setup)
+
+**[Part 0.5 — The Go you'll need](#part-05--the-go-youll-need)** — skim now, come back as needed
+
+- [Packages, and why `internal/` is special](#packages-and-why-internal-is-special)
+- [Exported means capitalised](#exported-means-capitalised)
+- [Structs and struct tags](#structs-and-struct-tags)
+- [Methods and pointer receivers](#methods-and-pointer-receivers)
+- [Pointers, `nil`, and zero values](#pointers-nil-and-zero-values)
+- [Multiple returns, and errors](#multiple-returns-and-errors)
+- [Interfaces](#interfaces)
+- [`context.Context`](#contextcontext)
+- [`defer`](#defer)
+- [Slices and maps](#slices-and-maps)
+- [Named types and `iota`](#named-types-and-iota)
+- [Goroutines, channels and `select`](#goroutines-channels-and-select)
+- [Struct embedding](#struct-embedding)
+- [Tests](#tests)
+- [Things that will bite you](#things-that-will-bite-you)
+
+**Make it run** — by the end of Part 5 you have a working service
+
+- [Part 1 — Your first activity](#part-1--your-first-activity)
+- [Part 2 — Your first workflow](#part-2--your-first-workflow)
+  - [The determinism rule, concretely](#the-determinism-rule-concretely)
+- [Part 3 — The worker](#part-3--the-worker)
+- [Part 4 — Durable timers](#part-4--durable-timers)
+- [Part 5 — Signals](#part-5--signals)
+  - [Racing a timer against a signal](#racing-a-timer-against-a-signal)
+
+**Make it correct** — the four bugs I actually shipped
+
+- [Part 6 — The bug that ate my "ended" message](#part-6--the-bug-that-ate-my-ended-message)
+- [Part 7 — Idempotency](#part-7--idempotency)
+- [Part 8 — The poller, and dedupe without a race](#part-8--the-poller-and-dedupe-without-a-race)
+  - [Detecting removals](#detecting-removals)
+- [Part 9 — The determinism trap](#part-9--the-determinism-trap)
+
+**Make it production-shaped**
+
+- [Part 10 — Schedules](#part-10--schedules)
+- [Part 11 — ContinueAsNew](#part-11--continueasnew)
+  - [The counter bug](#the-counter-bug)
+- [Part 12 — Testing, and time travel](#part-12--testing-and-time-travel)
+  - [Testing "it stays open forever"](#testing-it-stays-open-forever)
+  - [Tests worth writing](#tests-worth-writing)
+
+**Reference**
+
+- [What to do when it breaks](#what-to-do-when-it-breaks)
+- [Stretch work](#stretch-work)
+- [The short version](#the-short-version)
+
+---
+
 **Prerequisites:** comfortable with Go. No Temporal experience assumed.
 
 **Time:** the twelve parts are independent checkpoints. Parts 1–5 give you
