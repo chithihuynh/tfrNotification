@@ -257,6 +257,50 @@ You import by full module path, not relative path. The module name is in
 import "github.com/chithihuynh/tfrNotification/internal/faa"
 ```
 
+**That is a name, not a URL.** Go never fetches it. The first line of `go.mod`
+declares that the directory holding it *is* that name, so the import resolves by
+plain string substitution to a local path:
+
+```
+module github.com/chithihuynh/tfrNotification     ← go.mod, line 1
+       └──────────── names this directory ────────┘
+
+import "github.com/chithihuynh/tfrNotification/internal/faa"
+        └───────────── module name ──────────────┘└── subdir ─┘
+                       ↓                              ↓
+        /home/chi/src/tfrNotification        +  /internal/faa
+```
+
+No network, no GitHub, works offline, and works fine if the repo is private —
+Go was never going to look. Prove it:
+
+```bash
+go list -m
+# github.com/chithihuynh/tfrNotification
+
+go list -f '{{.Dir}}' github.com/chithihuynh/tfrNotification/internal/faa
+# /home/chi/src/tfrNotification/internal/faa
+```
+
+Two consequences worth internalising:
+
+- **Your current directory is irrelevant.** Imports resolve from the module root
+  — wherever `go.mod` lives. `cd internal/faa` and that same import string still
+  means the same package.
+- **Go has no relative imports.** `import "./telegram"` and `import "../faa"` are
+  not legal. Every import is a full module path, always.
+
+So why the URL shape? Module names share one global namespace, and a domain you
+control cannot collide with anyone else's. It also doubles as a fetch address
+for *other people's* modules: when Go sees `github.com/paulmach/orb` and it is
+not yours, it downloads from there. Same syntax, different resolution — the
+`go.mod` line is what short-circuits the fetch for your own code.
+
+You could rename the module to `tfrnotifier` and write
+`import "tfrnotifier/internal/faa"`. It would compile forever, offline. The
+`github.com/` prefix is convention, kept because it costs nothing and means
+publishing later just works.
+
 Then you use it as `faa.ParseDetail(...)` — the last path element is the name.
 
 **You import a package, never a file.** The import path stops at `faa`, not
