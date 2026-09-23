@@ -366,25 +366,70 @@ round-trip.
 
 ### Structs and struct tags
 
-A struct groups fields. The backtick string after a field is a **tag** — metadata
-other libraries read via reflection:
+A struct groups **fields** — not variables; fields belong to a struct. Each line
+has three parts:
 
 ```go
 type ListEntry struct {
     NotamID  string `json:"notam_id"`
+//  ↑        ↑       ↑
+//  field    type    tag
     Type     string `json:"type"`
     Facility string `json:"facility"`
 }
 ```
 
-The tag tells `encoding/json` that the Go field `NotamID` maps to the JSON key
-`notam_id`. Without it you'd get `NotamID` as the key, which wouldn't match the
-FAA's feed.
+Those backticks are a **raw string literal** attached to the field. The compiler
+does not interpret it — to Go it is just a string sitting there. Libraries read
+it at runtime through reflection. The convention inside is `key:"value"` pairs.
 
-This matters for Temporal: **activity inputs and outputs get serialised to
-JSON** and stored in history. Always use a struct with tags rather than loose
-parameters, so you can add a field later without breaking workflows already
-running against the old shape.
+`json:"notam_id"` tells `encoding/json` to call this field `notam_id` when
+serialising. Compare:
+
+```go
+// no tags                    // with tags
+type T struct {               type T struct {
+    NotamID string                NotamID string `json:"notam_id"`
+}                             }
+
+{"NotamID":"6/4614"}          {"notam_id":"6/4614"}
+```
+
+Go field names are capitalised CamelCase; JSON usually is not. The tag bridges
+the two — and here it is mandatory, because the FAA sends `notam_id`. Without
+the tag, `NotamID` silently stays `""` forever.
+
+This matters twice over for Temporal: **activity inputs and outputs get
+serialised to JSON and stored in history**, so these tags decide what your
+history looks like and become part of your wire format. Always use a struct
+rather than loose parameters, so you can add a field later without breaking
+workflows already running against the old shape.
+
+Options you will see:
+
+```go
+End *time.Time `json:"end,omitempty"`    // omit the key entirely when nil/zero
+Secret string  `json:"-"`                // never serialise
+Name string    `json:"name" xml:"Name"`  // several libraries, space-separated
+```
+
+`omitempty` is on `faa.TFR.End` so a TFR with no end time produces no `end` key
+at all, rather than a misleading `null` or zero date.
+
+Two traps:
+
+- **Only exported fields serialise.** A lowercase field is invisible to
+  `encoding/json` and to Temporal, tag or not:
+
+  ```go
+  type Bad struct {
+      text string `json:"text"`   // never appears in output. ever.
+  }
+  ```
+
+- **Typos are silent.** `jsonn:"text"` compiles and does nothing; the field
+  quietly falls back to `Text`. `go vet` catches malformed tags, which is one
+  good reason to run it.
 
 ### Methods and pointer receivers
 
