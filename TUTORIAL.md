@@ -508,7 +508,27 @@ Name string    `json:"name" xml:"Name"`  // several libraries, space-separated
 ```
 
 `omitempty` is on `faa.TFR.End` so a TFR with no end time produces no `end` key
-at all, rather than a misleading `null` or zero date.
+at all, rather than a misleading zero date.
+
+That only works because `End` is a **pointer**, and the two are connected.
+`omitempty` treats as empty: `false`, `0`, `""`, a nil pointer, or an empty
+array/slice/map. **A struct is never empty to it**, so on a plain `time.Time`
+the option does nothing at all:
+
+```go
+End time.Time  `json:"end,omitempty"`   // omitempty is ignored
+// always emits {"end":"0001-01-01T00:00:00Z"}
+
+End *time.Time `json:"end,omitempty"`   // works
+// nil → {}                             key absent entirely
+// set → {"end":"2026-10-03T23:30:00Z"}
+```
+
+Since this struct is serialised into Temporal's workflow history, that is the
+difference between history that records "no end time" and history that records
+"ended in year 1". See [Pointers, `nil`, and zero
+values](#pointers-nil-and-zero-values) for why that distinction sinks the
+workflow.
 
 Two traps:
 
