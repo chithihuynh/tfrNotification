@@ -9,7 +9,7 @@ import (
 // Activites carries the dependencies every activity method needs. Making
 // activites methods on a struct rather than free functions is how you inject
 // clients without package-level globals
-type Activites struct {
+type Activities struct {
 	Telegram telegram.Poster
 }
 
@@ -22,7 +22,7 @@ type PostMessageOutput struct {
 	MessageID int64 `json:"message_id"`
 }
 
-func (a *Activites) PostMessage(ctx context.Context, in PostMessageInput) (*PostMessageOutput, error) {
+func (a *Activities) PostMessage(ctx context.Context, in PostMessageInput) (*PostMessageOutput, error) {
 	id, err := a.Telegram.Send(ctx, telegram.SendRequest{
 		Text:    in.Text,
 		ReplyTo: in.ReplyTo,
