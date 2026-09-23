@@ -12,6 +12,50 @@ its own workflow that lives exactly as long as the restriction does.
 
 ---
 
+> ## ⚠️ You are on the `tutorial` branch
+>
+> **The Temporal layer has been removed on purpose.** This branch is the
+> starting point for [TUTORIAL.md](TUTORIAL.md), which walks through rebuilding
+> it. The rest of this README describes the finished service and is therefore
+> partly ahead of what is actually here.
+>
+> **Gone from this branch** — you create these as you work through the tutorial:
+>
+> | Missing | Rebuilt in |
+> |---|---|
+> | `internal/activities` | Part 1 |
+> | `internal/workflows` | Parts 2, 6, 8 |
+> | `cmd/worker` | Part 3 |
+> | `cmd/scheduler-setup` | Part 10 |
+>
+> So `make run-worker`, `make schedule` and `docker compose up worker` all fail
+> until you have written those. That is expected, not a broken checkout.
+>
+> **What does work right now:**
+>
+> ```bash
+> go test ./...              # every remaining package passes
+> go run ./cmd/tfrcheck -v   # one-shot: fetch, filter, format, print
+> ```
+>
+> `cmd/tfrcheck` exercises the whole domain layer — FAA client, XML parser,
+> geometry filter, message formatter — without any Temporal. What it cannot do
+> is remember what it already announced, wait days for a start time, or survive
+> a restart. Those three gaps are what the tutorial fills in.
+>
+> The complete implementation lives on the `tfrBase` branch:
+>
+> ```bash
+> git show tfrBase:cmd/worker/main.go              # read one file
+> git diff tfrBase -- internal/workflows           # compare your work
+> git checkout tfrBase                             # switch to the finished service
+> ```
+>
+> Design notes for the Temporal layer are in `DESIGN.md` on `tfrBase`. They give
+> away the answers to Parts 8, 9 and 11, which is why they are not on this branch.
+
+---
+
 ## Quick start
 
 You need Go 1.22+ and either Docker or the [Temporal CLI](https://docs.temporal.io/cli).
