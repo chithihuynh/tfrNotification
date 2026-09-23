@@ -195,6 +195,43 @@ import "github.com/chithihuynh/tfrNotification/internal/faa"
 
 Then you use it as `faa.ParseDetail(...)` — the last path element is the name.
 
+**You import a package, never a file.** The import path stops at `faa`, not
+`faa/detail`, because `detail.go` is not an importable thing — it is one file
+inside the `faa` package:
+
+```
+internal/faa/
+  client.go     ← package faa
+  coords.go     ← package faa
+  detail.go     ← package faa
+  model.go      ← package faa
+```
+
+All four declare `package faa`, so Go merges them into a single namespace. Code
+in `detail.go` calls a function defined in `coords.go` with no import and no
+qualifier, as though they were the same file:
+
+```go
+// in detail.go
+lat, err := ParseCoord(v.GeoLat)   // defined in coords.go
+```
+
+And that one import gives you everything exported from all of them —
+`faa.ParseDetail`, `faa.ParseCoord`, `faa.NewClient`, `faa.TFR`.
+
+File names are organisation for humans, nothing more. Paste all four into one
+`faa.go` and the compiler behaves identically.
+
+This differs from most languages: Python has `from pkg.module import x`,
+JavaScript has `import {x} from './file.js'`, Java wants one public class per
+file. Go draws the boundary at the **directory**.
+
+Making `detail` importable on its own would mean giving it its own directory and
+package clause (`internal/faa/detail/`, `package detail`). That is a real design
+decision rather than a formality — a separate package can no longer see `faa`'s
+unexported helpers, and you open the door to an import cycle if `faa` ever needs
+`detail` back.
+
 `internal/` is enforced by the compiler: nothing outside this module can import
 those packages. It's how you say "this is ours, not API." Code in `cmd/` is the
 opposite — each subdirectory is a `package main` with a `func main()`, which is
