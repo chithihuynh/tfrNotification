@@ -25,6 +25,7 @@ the part that matters.
 **[Part 0.5 — The Go you'll need](#part-05--the-go-youll-need)** — skim now, come back as needed
 
 - [Packages, and why `internal/` is special](#packages-and-why-internal-is-special)
+- [The three kinds of import, and finding them](#the-three-kinds-of-import-and-finding-them)
 - [Exported means capitalised](#exported-means-capitalised)
 - [Structs and struct tags](#structs-and-struct-tags)
 - [Methods and pointer receivers](#methods-and-pointer-receivers)
@@ -352,6 +353,53 @@ package and have the dependency point one way. I put it in `activities`, in a
 file called `contract.go`, so `workflows` imports `activities` and never the
 reverse.
 
+### The three kinds of import, and finding them
+
+Import paths come in three flavours, told apart by the **first path element**:
+
+```go
+import (
+    "context"                                                   // no dot → stdlib
+    "net/http"                                                  // "net", no dot → stdlib
+
+    "go.temporal.io/sdk/workflow"                               // dot → external
+    "github.com/paulmach/orb"                                   // dot → external
+
+    "github.com/chithihuynh/tfrNotification/internal/telegram"  // your module
+)
+```
+
+**No dot in the first element means the standard library.** It ships with Go,
+lives in your Go installation, and never appears in `go.mod` — which is why
+`go.mod` lists only orb, testify and temporal while `context`, `fmt`, `time` and
+`strings` are simply there.
+
+The three groups separated by blank lines are convention: stdlib, external,
+local. `goimports` maintains it for you on save.
+
+To find where anything actually lives:
+
+```bash
+go env GOROOT                          # where the standard library is
+go list -f '{{.Dir}}' context          # the directory of any package
+go doc context.WithTimeout             # docs for one symbol
+go doc -src context.WithTimeout        # its source
+```
+
+In VS Code the Go extension runs `gopls`, so navigation works on every import
+including the standard library and dependencies:
+
+| Key | Does |
+|---|---|
+| **F12** / **Ctrl+Click** | Go to definition — works on the import path itself |
+| **Alt+F12** | Peek definition inline |
+| **Shift+F12** | Find all references |
+| **Ctrl+T** | Search symbols across the workspace and its dependencies |
+| hover | Signature, docs, and which package it came from |
+
+Ctrl+Click on `"context"` and you land in `$GOROOT/src/context/context.go` —
+the real standard library source. It is readable Go and worth browsing.
+
 ### Exported means capitalised
 
 ```go
@@ -541,17 +589,60 @@ implementations do too.
 
 ### `context.Context`
 
-`ctx` is the first parameter of almost every I/O function in Go. It carries
-cancellation and deadlines: if the caller gives up, `ctx` is cancelled and the
-work stops instead of leaking.
+`ctx` is the first parameter of almost every I/O function in Go, and the first
+thing to understand is what it is **not**: it carries none of your data.
+
+```go
+func (a *Activities) PostMessage(ctx context.Context, in PostMessageInput) (*PostMessageOutput, error)
+//                               └──── control ────┘  └──── your data ───┘
+```
+
+`in` holds the message text and reply-to id. `ctx` holds the answer to one
+question: *should I still be doing this?* Think of it as a cancel button wired
+through every layer of a call stack.
+
+It is created at the top and passed down. From `cmd/tfrcheck`:
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 defer cancel()
 ```
 
-Temporal hands your activity a `ctx` that's cancelled when the activity times
-out. Pass it down to every HTTP call; don't store it in a struct.
+```
+tfrcheck creates ctx (2 minute budget)
+    └─> client.FetchList(ctx)
+          └─> client.get(ctx, url)
+                └─> http.NewRequestWithContext(ctx, ...)
+                      └─> the actual TCP connection
+```
+
+The bottom of that chain, in `internal/faa/client.go`, is where it earns its
+keep:
+
+```go
+req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+resp, err := hc.Do(req)
+```
+
+If the FAA stops responding and the two minutes expire, `ctx` is cancelled,
+`hc.Do` returns an error immediately, and the connection is torn down. Without
+it a hung request would sit there until the OS gave up.
+
+**In an activity you do not create it — Temporal does**, and Temporal cancels it
+when the activity hits its `StartToCloseTimeout`. So this:
+
+```go
+StartToCloseTimeout: 2 * time.Minute,
+```
+
+is enforced *through* `ctx`. Your only job is to pass it to anything that does
+I/O. Call `http.Get(url)` instead and the timeout has no way to reach your
+request, so the activity hangs past its own deadline.
+
+Rules: first parameter, always named `ctx`, pass it down, never store it in a
+struct, never pass `nil` (use `context.Background()`). It can carry values via
+`context.WithValue`, but not for business data — Temporal uses that to stash
+activity metadata, which is how `activity.GetInfo(ctx)` knows the workflow id.
 
 **Watch out:** Temporal also has `workflow.Context`, a completely different type.
 Activities take `context.Context`. Workflows take `workflow.Context`. Mixing them
