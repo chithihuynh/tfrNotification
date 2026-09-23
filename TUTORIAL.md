@@ -530,8 +530,43 @@ it when building, so fixtures live there.
 ### Things that will bite you
 
 - **Unused imports and variables are compile errors**, not warnings. Delete them.
-- **`err` shadowing.** Inside `if x, err := f(); err != nil {}`, that `err` is a
-  new variable scoped to the `if`. Assigning to an outer `err` there won't work.
+- **Shadowing in an `if` initializer.** `:=` *declares* a new variable for
+  **every name on its left**. An `if`, `for` or `switch` initializer opens a new
+  scope, so those variables are new even when names of the same spelling already
+  exist outside — and they disappear at the closing brace:
+
+  ```go
+  var cfg *Config          // ── OUTER cfg, nil
+  var err error            // ── OUTER err, nil
+
+  if cfg, err := Load(); err != nil {
+  //  ↑     ↑  both declared HERE, in the if's own scope
+      return err
+  }                        // ── both inner variables cease to exist
+
+  use(cfg)                 // OUTER cfg: never assigned, still nil → panic
+  ```
+
+  `Load()` returned a perfectly good config. It went into the **inner** `cfg`,
+  which is gone. Note this has nothing to do with errors: `cfg` is shadowed for
+  exactly the same reason `err` is. It is simply on the left of `:=`.
+
+  What people picture happening is what `=` would do — assign the existing
+  outer variables. `:=` never does that; it makes new ones.
+
+  Confusingly, at ordinary statement level `:=` *does* reuse an existing
+  variable of the same scope: `data, err := Read(cfg)` declares `data` and
+  reuses `err`. Inside an initializer it never does.
+
+  Use `=` with pre-declared variables, or just split the lines, which is what
+  this codebase does nearly everywhere:
+
+  ```go
+  cfg, err := Load()
+  if err != nil {
+      return err
+  }
+  ```
 - **Appending without reassigning.** `append(s, x)` returns a new slice; ignoring
   the return does nothing.
 - **Capitalisation controls serialisation.** A lowercase struct field won't make
