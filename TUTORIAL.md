@@ -554,14 +554,52 @@ func (a *Activities) PostMessage(ctx context.Context, in PostMessageInput) (*Pos
 //   ^^^^^^^^^^^^^^ receiver
 ```
 
-`*Activities` is a **pointer receiver** — the method gets a pointer to the
-struct, so it can see shared fields (the Telegram client, the config) without
-them being globals. That's why activities are methods on a struct here: it's
-dependency injection without magic.
+```go
+func (a *Activities) PostMessage(ctx context.Context, in PostMessageInput) (*PostMessageOutput, error)
+//   └─ receiver ─┘  └─ name ──┘ └────────── parameters ──────────────┘  └───── returns ─────┘
+```
 
-`(a Activities)` without the `*` would copy the struct on every call. Rule of
-thumb: use a pointer receiver unless you have a specific reason not to, and
-don't mix the two on one type.
+**The receiver is a parameter in a special position.** Go will show you this — a
+*method expression* strips the sugar off:
+
+```go
+f := (*Activities).PostMessage
+// f has type func(*Activities, context.Context, PostMessageInput) (*PostMessageOutput, error)
+
+f(acts, ctx, in)       // identical to acts.PostMessage(ctx, in)
+```
+
+So why the special position? Three things you only get from a receiver: the
+function is attached to the type (another type can have its own `PostMessage`
+with no collision); only methods satisfy **interfaces**; and it carries
+dependencies without them appearing in the signature.
+
+That last one drives the design. The split is:
+
+| | Holds | Set |
+|---|---|---|
+| Receiver `a` | long-lived dependencies — Telegram client, config, cache | once, at startup |
+| Parameter `in` | per-call data — message text, reply-to id | every call |
+| Parameter `ctx` | per-call control — should I still be doing this | every call |
+
+Where it pays off is Part 3:
+
+```go
+w.RegisterActivityWithOptions(acts.PostMessage, activity.RegisterOptions{Name: "PostMessage"})
+```
+
+`acts.PostMessage` with no parentheses is a **method value** — the receiver is
+baked in, so what Temporal receives is exactly
+`func(context.Context, PostMessageInput) (*PostMessageOutput, error)`, the shape
+it requires. Your Telegram client rode along inside `acts` without ever
+appearing in the signature. Without a receiver you would need a package-level
+global or a closure. It is also why swapping `telegram.Client` for
+`telegram.DryRunClient` in `main()` changes every activity's behaviour without
+touching a single activity function.
+
+`*Activities` is a **pointer receiver**. `(a Activities)` without the `*` would
+copy the struct on every call. Rule of thumb: use a pointer receiver unless you
+have a specific reason not to, and don't mix the two on one type.
 
 ### Pointers, `nil`, and zero values
 
