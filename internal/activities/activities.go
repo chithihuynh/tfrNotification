@@ -15,7 +15,7 @@ type Activities struct {
 
 type PostMessageInput struct {
 	Text    string `json:"text"`
-	ReplyTo int64  `json:"replay_to"`
+	ReplyTo int64  `json:"reply_to"`
 }
 
 type PostMessageOutput struct {
