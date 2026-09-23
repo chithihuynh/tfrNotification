@@ -1057,6 +1057,126 @@ minus the printing, plus converting `res.Matches` into `[]TFRSnapshot`.
 activity, and print what comes back. That hits the live FAA endpoint, so it is a
 slow test — fine for now.
 
+<details>
+<summary><strong>Walkthrough</strong> — open this if you would rather be led through it</summary>
+
+<br>
+
+**The signature.**
+
+```go
+func (a *Activities) FetchAndFilterTFRs(ctx context.Context) (*FetchAndFilterOutput, error) {
+```
+
+No input parameter: a poll takes no arguments, it just asks "what is out there?"
+
+**Fetch.**
+
+```go
+	entries, err := a.FAA.FetchList(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("fetch FAA list: %w", err)
+	}
+```
+
+`a.FAA` is the field you added in step 1. `ctx` passes straight through so the
+activity's `StartToCloseTimeout` can actually reach the HTTP request.
+
+`%w` wraps rather than flattens, so the original error stays inspectable by
+`errors.As` higher up. Worth making a habit.
+
+**Filter.**
+
+```go
+	res, err := a.Filter.Apply(ctx, entries)
+	if err != nil {
+		return nil, fmt.Errorf("filter TFRs: %w", err)
+	}
+```
+
+`Apply` does the work you already watched happen in `tfrcheck`: narrow to
+candidates, fetch each detail XML, run the geometry test. It returns a
+`*filter.Result`:
+
+```go
+type Result struct {
+    Matches []Match    // each Match has .Entry, .TFR and .Reason
+    SeenIDs []string
+    Errors  []error    // per-NOTAM failures that did NOT abort the poll
+}
+```
+
+**Convert.**
+
+`filter.Match` is not what the workflow wants — it carries a `Reason` string for
+logs and no fingerprint. So translate:
+
+```go
+	out := &FetchAndFilterOutput{
+		SeenIDs:  res.SeenIDs,
+		ListSize: len(entries),
+	}
+
+	for _, m := range res.Matches {
+		out.Matches = append(out.Matches, TFRSnapshot{
+			TFR:         m.TFR,
+			Fingerprint: m.TFR.Fingerprint(),
+		})
+	}
+
+	return out, nil
+}
+```
+
+`out.Matches` starts as a nil slice; `append` handles that, so no `make` needed.
+
+That translation step is the idea worth taking away: **`filter.Match` is an
+internal shape, `TFRSnapshot` is your wire format.** Once it crosses into
+Temporal it is serialised into history, so you want to control exactly what goes
+in rather than exporting whatever the filter package happens to use today.
+
+**Test it.**
+
+```go
+func TestFetchAndFilterTFRs(t *testing.T) {
+	region, err := geo.LoadRegion("../../configs/front_range.geojson", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := faa.NewClient()
+	cache := faa.NewDetailCache(client, faa.DefaultCacheTTL)
+	f, err := filter.New(config.FilterFrontRange, region, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a := &Activities{FAA: client, Filter: f}
+
+	out, err := a.FetchAndFilterTFRs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Logf("list=%d  matches=%d  seen=%d", out.ListSize, len(out.Matches), len(out.SeenIDs))
+	for _, m := range out.Matches {
+		t.Logf("%s  fingerprint=%s", m.TFR.NotamID, m.Fingerprint)
+	}
+}
+```
+
+The path is `../../configs/...` because tests run with the working directory set
+to their own package directory, here `internal/activities/`.
+
+```bash
+go test -v ./internal/activities/ -run TestFetchAndFilter
+```
+
+This hits the live FAA endpoint, so expect a couple of seconds. `matches=0` is
+a normal result — `list=95 matches=0 seen=95` proves it worked.
+
+</details>
+
 ---
 
 ## Part 2 — Your first workflow
