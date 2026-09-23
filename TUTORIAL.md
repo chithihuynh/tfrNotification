@@ -13,10 +13,14 @@ the part that matters.
 
 ## Contents
 
+Tick the boxes as you go — edit this file and put an `x` between the brackets.
+See [Tracking your progress](#tracking-your-progress) below for two other ways
+to know where you are.
+
 **Background** — read once before starting
 
-- [Why this problem needs Temporal](#why-this-problem-needs-temporal)
-- [Part 0 — Concepts and setup](#part-0--concepts-and-setup)
+- [ ] [Why this problem needs Temporal](#why-this-problem-needs-temporal)
+- [ ] [Part 0 — Concepts and setup](#part-0--concepts-and-setup)
   - [The server is not the worker](#the-server-is-not-the-worker)
   - [Why this separation is the whole point](#why-this-separation-is-the-whole-point)
   - [Where the pieces live in this project](#where-the-pieces-live-in-this-project)
@@ -43,36 +47,78 @@ the part that matters.
 
 **Make it run** — by the end of Part 5 you have a working service
 
-- [Part 1 — Your first activity](#part-1--your-first-activity)
-- [Part 2 — Your first workflow](#part-2--your-first-workflow)
+- [ ] [Part 1 — Your first activity](#part-1--your-first-activity)
+- [ ] [Part 2 — Your first workflow](#part-2--your-first-workflow)
   - [The determinism rule, concretely](#the-determinism-rule-concretely)
-- [Part 3 — The worker](#part-3--the-worker)
-- [Part 4 — Durable timers](#part-4--durable-timers)
-- [Part 5 — Signals](#part-5--signals)
+- [ ] [Part 3 — The worker](#part-3--the-worker)
+- [ ] [Part 4 — Durable timers](#part-4--durable-timers)
+- [ ] [Part 5 — Signals](#part-5--signals)
   - [Racing a timer against a signal](#racing-a-timer-against-a-signal)
 
 **Make it correct** — the four bugs I actually shipped
 
-- [Part 6 — The bug that ate my "ended" message](#part-6--the-bug-that-ate-my-ended-message)
-- [Part 7 — Idempotency](#part-7--idempotency)
-- [Part 8 — The poller, and dedupe without a race](#part-8--the-poller-and-dedupe-without-a-race)
+- [ ] [Part 6 — The bug that ate my "ended" message](#part-6--the-bug-that-ate-my-ended-message)
+- [ ] [Part 7 — Idempotency](#part-7--idempotency)
+- [ ] [Part 8 — The poller, and dedupe without a race](#part-8--the-poller-and-dedupe-without-a-race)
   - [Detecting removals](#detecting-removals)
-- [Part 9 — The determinism trap](#part-9--the-determinism-trap)
+- [ ] [Part 9 — The determinism trap](#part-9--the-determinism-trap)
 
 **Make it production-shaped**
 
-- [Part 10 — Schedules](#part-10--schedules)
-- [Part 11 — ContinueAsNew](#part-11--continueasnew)
+- [ ] [Part 10 — Schedules](#part-10--schedules)
+- [ ] [Part 11 — ContinueAsNew](#part-11--continueasnew)
   - [The counter bug](#the-counter-bug)
-- [Part 12 — Testing, and time travel](#part-12--testing-and-time-travel)
+- [ ] [Part 12 — Testing, and time travel](#part-12--testing-and-time-travel)
   - [Testing "it stays open forever"](#testing-it-stays-open-forever)
   - [Tests worth writing](#tests-worth-writing)
 
 **Reference**
 
+- [Tracking your progress](#tracking-your-progress)
 - [What to do when it breaks](#what-to-do-when-it-breaks)
 - [Stretch work](#stretch-work)
 - [The short version](#the-short-version)
+
+---
+
+## Tracking your progress
+
+Three ways, and they answer different questions.
+
+**Where am I in this document?** VS Code's **Outline** panel (in the Explorer
+sidebar, bottom section) lists every heading and highlights the one you are
+currently inside as you scroll. The **breadcrumb bar** at the top of the editor
+shows the same thing in one line. `Ctrl+Shift+O` opens a searchable heading
+jump-list — type `part 6` and hit enter.
+
+**How much have I done?** The checkboxes in the contents above. Edit the file
+and put an `x` in the brackets. VS Code's Markdown preview (`Ctrl+Shift+V`)
+renders them as real checkboxes.
+
+**What state is my code in?** This is the useful one. Commit after each part:
+
+```bash
+git add -A && git commit -m "Part 3: worker"
+```
+
+Then `git log --oneline` is a progress log tied to actual working code, and you
+can always get back to a part that worked:
+
+```bash
+git log --oneline
+# a1b2c3d Part 4: durable timers
+# e4f5g6h Part 3: worker
+# ...
+
+git diff HEAD~1          # what did I change in the last part?
+git stash                # park a mess without losing it
+```
+
+It also makes comparing against the reference meaningful at each step:
+
+```bash
+git diff tfrBase -- internal/workflows
+```
 
 ---
 
