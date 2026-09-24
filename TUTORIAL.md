@@ -47,7 +47,7 @@ to know where you are.
 
 **Make it run** — by the end of Part 5 you have a working service
 
-- [ ] [Part 1 — Your first activity](#part-1--your-first-activity)
+- [x] [Part 1 — Your first activity](#part-1--your-first-activity)
 - [ ] [Part 2 — Your first workflow](#part-2--your-first-workflow)
   - [The determinism rule, concretely](#the-determinism-rule-concretely)
 - [ ] [Part 3 — The worker](#part-3--the-worker)
