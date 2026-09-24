@@ -67,11 +67,13 @@ func (a *Activities) FetchAndFilterTFRs(ctx context.Context) (*FetchAndFilterOut
 	fmt.Printf("matches=%d  seen=%d  soft errors=%d\n",
 		len(res.Matches), len(res.SeenIDs), len(res.Errors))
 
+	fmt.Printf("\nres.Matches i\n")
 	for _, m := range res.Matches {
 		fmt.Printf("  MATCH %s — %s\n", m.Entry.NotamID, m.Reason)
 		fmt.Printf("    %s | start=%s | hasEnd=%v | shapes=%d\n",
 			m.Entry.Description, m.TFR.Start, m.TFR.HasEnd(), len(m.TFR.AllShapes()))
 	}
+	fmt.Printf("\nres.Matches f\n")
 
 	for _, e := range res.Errors {
 		fmt.Printf("  soft error: %v\n", e)
