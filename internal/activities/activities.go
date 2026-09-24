@@ -2,6 +2,7 @@ package activities
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"github.com/chithihuynh/tfrNotification/internal/faa"
@@ -64,21 +65,6 @@ func (a *Activities) FetchAndFilterTFRs(ctx context.Context) (*FetchAndFilterOut
 		return nil, fmt.Errorf("filter TFRs: %w", err)
 	}
 
-	fmt.Printf("matches=%d  seen=%d  soft errors=%d\n",
-		len(res.Matches), len(res.SeenIDs), len(res.Errors))
-
-	fmt.Printf("\nres.Matches i\n")
-	for _, m := range res.Matches {
-		fmt.Printf("  MATCH %s — %s\n", m.Entry.NotamID, m.Reason)
-		fmt.Printf("    %s | start=%s | hasEnd=%v | shapes=%d\n",
-			m.Entry.Description, m.TFR.Start, m.TFR.HasEnd(), len(m.TFR.AllShapes()))
-	}
-	fmt.Printf("\nres.Matches f\n")
-
-	for _, e := range res.Errors {
-		fmt.Printf("  soft error: %v\n", e)
-	}
-
 	// Convert
 	out := &FetchAndFilterOutput{
 		SeedIDs:  res.SeenIDs,
@@ -90,6 +76,18 @@ func (a *Activities) FetchAndFilterTFRs(ctx context.Context) (*FetchAndFilterOut
 			TFR:         m.TFR,
 			FingerPrint: m.TFR.Fingerprint(),
 		})
+	}
+	fmt.Printf("out: listSize=%d  matches=%d  seen=%d\n",
+		out.ListSize, len(out.Matches), len(out.SeedIDs))
+
+	for i, m := range out.Matches {
+		fmt.Printf("  [%d] %s  fingerprint=%s  start=%s  shapes=%d\n",
+			i, m.TFR.NotamID, m.FingerPrint, m.TFR.Start, len(m.TFR.AllShapes()))
+	}
+
+	if len(out.Matches) > 0 {
+		b, _ := json.MarshalIndent(out.Matches[0], "", "  ")
+		fmt.Printf("first match:\n%s\n", b)
 	}
 
 	return out, nil
