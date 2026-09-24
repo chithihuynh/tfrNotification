@@ -18,7 +18,7 @@ import (
 //
 //	go test -v ./internal/activities/
 func TestFetchAndFilterTFRs(t *testing.T) {
-	region, err := geo.LoadRegion("../../configs/front_range.geojson", 0)
+	region, err := geo.LoadRegion("../../configs/front_range.geojson", 100)
 	if err != nil {
 		t.Fatal(err)
 	}

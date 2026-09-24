@@ -2,7 +2,6 @@ package activities
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/chithihuynh/tfrNotification/internal/faa"
@@ -76,18 +75,6 @@ func (a *Activities) FetchAndFilterTFRs(ctx context.Context) (*FetchAndFilterOut
 			TFR:         m.TFR,
 			FingerPrint: m.TFR.Fingerprint(),
 		})
-	}
-	fmt.Printf("out: listSize=%d  matches=%d  seen=%d\n",
-		out.ListSize, len(out.Matches), len(out.SeedIDs))
-
-	for i, m := range out.Matches {
-		fmt.Printf("  [%d] %s  fingerprint=%s  start=%s  shapes=%d\n",
-			i, m.TFR.NotamID, m.FingerPrint, m.TFR.Start, len(m.TFR.AllShapes()))
-	}
-
-	if len(out.Matches) > 0 {
-		b, _ := json.MarshalIndent(out.Matches[0], "", "  ")
-		fmt.Printf("first match:\n%s\n", b)
 	}
 
 	return out, nil
