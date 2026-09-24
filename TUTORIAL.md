@@ -1118,7 +1118,9 @@ logs and no fingerprint. So translate:
 	}
 
 	for _, m := range res.Matches {
-		out.Matches = append(out.Matches, TFRSnapshot{
+		// res.Matches is []filter.Match, so m is a filter.Match. Go infers
+		// that from the range, which is why the type name appears nowhere.
+		out.Matches = append(out.Matches, TFRSnapshot{  // ← the translation
 			TFR:         m.TFR,
 			Fingerprint: m.TFR.Fingerprint(),
 		})
@@ -1130,10 +1132,36 @@ logs and no fingerprint. So translate:
 
 `out.Matches` starts as a nil slice; `append` handles that, so no `make` needed.
 
-That translation step is the idea worth taking away: **`filter.Match` is an
-internal shape, `TFRSnapshot` is your wire format.** Once it crosses into
-Temporal it is serialised into history, so you want to control exactly what goes
-in rather than exporting whatever the filter package happens to use today.
+That loop body is the translation step, and it is worth looking at with both
+types side by side:
+
+```go
+// filter.Match — what the filter package produces
+type Match struct {
+    Entry  faa.ListEntry   // dropped
+    TFR    *faa.TFR        // kept
+    Reason string          // dropped: it exists for logs
+}
+
+// TFRSnapshot — what you hand to Temporal
+type TFRSnapshot struct {
+    TFR         *faa.TFR   // kept
+    Fingerprint string     // computed here
+}
+```
+
+Keep one field, drop two, add one. The idea: **`filter.Match` is an internal
+shape, `TFRSnapshot` is your wire format.** Once it crosses into Temporal it is
+serialised into history, so you want to control exactly what goes in rather than
+exporting whatever the filter package happens to use today.
+
+> Types you never wrote down are everywhere in Go, because `:=` and `range`
+> infer them. Hover a variable in VS Code to see what gopls thinks it is, or
+> print `%T`:
+>
+> ```go
+> t.Logf("%T", m)   // filter.Match
+> ```
 
 **Test it.**
 
