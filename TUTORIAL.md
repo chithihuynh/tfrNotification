@@ -36,7 +36,7 @@ to know where you are.
 - [ ] [Pointers, `nil`, and zero values](#pointers-nil-and-zero-values)
 - [ ] [Multiple returns, and errors](#multiple-returns-and-errors)
 - [ ] [Interfaces](#interfaces)
-- [ ] [`context.Context`](#contextcontext)
+- [x] [`context.Context`](#contextcontext)
 - [ ] [`defer`](#defer)
 - [ ] [Slices and maps](#slices-and-maps)
 - [ ] [Named types and `iota`](#named-types-and-iota)
@@ -48,7 +48,7 @@ to know where you are.
 **Make it run** — by the end of Part 5 you have a working service
 
 - [x] [Part 1 — Your first activity](#part-1--your-first-activity)
-- [ ] [Part 2 — Your first workflow](#part-2--your-first-workflow)
+- [x] [Part 2 — Your first workflow](#part-2--your-first-workflow)
   - [The determinism rule, concretely](#the-determinism-rule-concretely)
 - [ ] [Part 3 — The worker](#part-3--the-worker)
 - [ ] [Part 4 — Durable timers](#part-4--durable-timers)
