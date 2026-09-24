@@ -28,22 +28,22 @@ to know where you are.
 
 **[Part 0.5 — The Go you'll need](#part-05--the-go-youll-need)** — skim now, come back as needed
 
-- [Packages, and why `internal/` is special](#packages-and-why-internal-is-special)
-- [The three kinds of import, and finding them](#the-three-kinds-of-import-and-finding-them)
-- [Exported means capitalised](#exported-means-capitalised)
-- [Structs and struct tags](#structs-and-struct-tags)
-- [Methods and pointer receivers](#methods-and-pointer-receivers)
-- [Pointers, `nil`, and zero values](#pointers-nil-and-zero-values)
-- [Multiple returns, and errors](#multiple-returns-and-errors)
-- [Interfaces](#interfaces)
-- [`context.Context`](#contextcontext)
-- [`defer`](#defer)
-- [Slices and maps](#slices-and-maps)
-- [Named types and `iota`](#named-types-and-iota)
-- [Goroutines, channels and `select`](#goroutines-channels-and-select)
-- [Struct embedding](#struct-embedding)
-- [Tests](#tests)
-- [Things that will bite you](#things-that-will-bite-you)
+- [ ] [Packages, and why `internal/` is special](#packages-and-why-internal-is-special)
+- [ ] [The three kinds of import, and finding them](#the-three-kinds-of-import-and-finding-them)
+- [ ] [Exported means capitalised](#exported-means-capitalised)
+- [ ] [Structs and struct tags](#structs-and-struct-tags)
+- [ ] [Methods and pointer receivers](#methods-and-pointer-receivers)
+- [ ] [Pointers, `nil`, and zero values](#pointers-nil-and-zero-values)
+- [ ] [Multiple returns, and errors](#multiple-returns-and-errors)
+- [ ] [Interfaces](#interfaces)
+- [ ] [`context.Context`](#contextcontext)
+- [ ] [`defer`](#defer)
+- [ ] [Slices and maps](#slices-and-maps)
+- [ ] [Named types and `iota`](#named-types-and-iota)
+- [ ] [Goroutines, channels and `select`](#goroutines-channels-and-select)
+- [ ] [Struct embedding](#struct-embedding)
+- [ ] [Tests](#tests)
+- [ ] [Things that will bite you](#things-that-will-bite-you)
 
 **Make it run** — by the end of Part 5 you have a working service
 
