@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/chithihuynh/tfrNotification/internal/config"
+	"github.com/chithihuynh/tfrNotification/internal/faa"
+	"github.com/chithihuynh/tfrNotification/internal/filter"
+	"github.com/chithihuynh/tfrNotification/internal/geo"
 	"github.com/chithihuynh/tfrNotification/internal/telegram"
 )
 
@@ -13,6 +17,36 @@ import (
 // does. This is the fastest feedback loop you have until Part 3.
 //
 //	go test -v ./internal/activities/
+func TestFetchAndFilterTFRs(t *testing.T) {
+	region, err := geo.LoadRegion("../../configs/front_range.geojson", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := faa.NewClient()
+	cache := faa.NewDetailCache(client, faa.DefaultCacheTTL)
+	f, err := filter.New(config.FilterFrontRange, region, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a := &Activities{FAA: client, Filter: f}
+
+	out, err := a.FetchAndFilterTFRs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Logf("list=%d matches=%d seen=%d", out.ListSize, len(out.Matches), len(out.SeedIDs))
+	for _, m := range out.Matches {
+		t.Logf("%s	fingerprint=%s", m.TFR.NotamID, m.FingerPrint)
+	}
+
+	t.Logf("cache: %+v", cache)
+	t.Logf("cached details: %d", cache.Len())
+
+}
+
 func TestPostMessage(t *testing.T) {
 	// DryRunClient satisfies telegram.Poster but never touches the network.
 	// It records what it was asked to send and hands back fake message ids.
