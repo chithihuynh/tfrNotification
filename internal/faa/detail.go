@@ -113,13 +113,16 @@ type xAbd struct {
 	Avx    []xAvx `xml:"Avx"`
 }
 
-// xAvx is one boundary vertex. Per AIXM 4.5, codeType describes the segment
-// that STARTS at this vertex and runs to the next one:
+// xAvx is one element of a boundary definition:
 //
-//	GRC       great-circle leg
+//	GRC       great-circle leg to this vertex
 //	RHL       rhumb line leg (treated as GRC; the difference is negligible here)
 //	CIR       the whole boundary is a circle centred on this point
 //	CWA / CCA clockwise / counter-clockwise arc about geoLatArc,geoLongArc
+//
+// An arc element usually has NO geoLat/geoLong of its own — it joins the vertex
+// before it to the vertex after it. See shapesFromAvx, which handles both that
+// form and the rarer one where the arc also carries a vertex.
 type xAvx struct {
 	CodeType     string `xml:"codeType"`
 	CodeDatum    string `xml:"codeDatum"`
@@ -267,6 +270,19 @@ func parseArea(g xTFRAreaGroup, idx int) (Area, error) {
 // shapesFromAvx walks a boundary vertex list and produces shapes. A CIR vertex
 // yields a standalone circle; everything else accumulates into a ring, with
 // CWA/CCA arcs densified in place.
+//
+// Not every Avx carries a vertex. Live documents express an arc as an element
+// holding ONLY the arc centre and radius, sitting between the two vertices it
+// joins — see detail_6_5408_arc.xml, a real sector-shaped TFR:
+//
+//	Avx GRC  A            \
+//	Avx GRC  B             |  straight leg A->B
+//	Avx CWA  centre only   |  arc from B, about this centre, round to...
+//	Avx GRC  A            /   ...here, closing the ring
+//
+// Other documents put a vertex on the arc element itself, so both forms are
+// handled: if the element has its own geoLat/geoLong the arc starts there,
+// otherwise it starts from the previous point already in the ring.
 func shapesFromAvx(avx []xAvx) ([]Shape, error) {
 	var (
 		out  []Shape
@@ -285,13 +301,14 @@ func shapesFromAvx(avx []xAvx) ([]Shape, error) {
 	}
 
 	for i, v := range avx {
-		pt, err := avxPoint(v)
-		if err != nil {
-			return nil, err
-		}
+		codeType := strings.ToUpper(strings.TrimSpace(v.CodeType))
 
-		switch strings.ToUpper(strings.TrimSpace(v.CodeType)) {
+		switch codeType {
 		case "CIR":
+			pt, err := avxPoint(v)
+			if err != nil {
+				return nil, err
+			}
 			radius, err := radiusNM(v.ValRadiusArc, v.UomRadiusArc)
 			if err != nil {
 				return nil, fmt.Errorf("circle radius: %w", err)
@@ -304,19 +321,45 @@ func shapesFromAvx(avx []xAvx) ([]Shape, error) {
 			if err != nil {
 				return nil, err
 			}
-			// The arc runs from this vertex to the next one. Without a next
-			// vertex there is nothing to sweep to, so keep the point only.
-			ring = append(ring, pt)
-			if i+1 < len(avx) {
-				next, err := avxPoint(avx[i+1])
+
+			// Where the arc starts: its own vertex if it has one, otherwise
+			// wherever the ring currently ends.
+			var from orb.Point
+			switch {
+			case hasPoint(v):
+				p, err := avxPoint(v)
 				if err != nil {
 					return nil, err
 				}
-				clockwise := strings.EqualFold(strings.TrimSpace(v.CodeType), "CWA")
-				ring = append(ring, densifyArc(center, pt, next, clockwise)...)
+				from = p
+				ring = append(ring, p)
+			case len(ring) > 0:
+				from = ring[len(ring)-1]
+			default:
+				// No vertex of its own and nothing before it: no start point,
+				// so there is no arc to draw.
+				continue
 			}
 
+			// Where it ends: the next element that carries a vertex, or back
+			// round to the start of the ring if this arc closes it.
+			to, ok := nextPoint(avx, i)
+			if !ok {
+				if len(ring) == 0 {
+					continue
+				}
+				to = ring[0]
+			}
+
+			// densifyArc returns only the intermediate points; the endpoint is
+			// appended by the next iteration (or by flush, when closing).
+			ring = append(ring, densifyArc(center, from, to, codeType == "CWA")...)
+
 		default: // GRC, RHL, and anything unrecognised: a plain vertex.
+			pt, err := avxPoint(v)
+			if err != nil {
+				return nil, err
+			}
 			ring = append(ring, pt)
 		}
 	}
@@ -326,6 +369,26 @@ func shapesFromAvx(avx []xAvx) ([]Shape, error) {
 		return nil, fmt.Errorf("boundary had %d vertices but produced no shape", len(avx))
 	}
 	return out, nil
+}
+
+// hasPoint reports whether an Avx carries its own boundary vertex, as opposed
+// to only an arc centre.
+func hasPoint(v xAvx) bool {
+	return strings.TrimSpace(v.GeoLat) != "" && strings.TrimSpace(v.GeoLong) != ""
+}
+
+// nextPoint returns the next vertex after index i that actually carries one,
+// skipping arc elements that only define a centre.
+func nextPoint(avx []xAvx, i int) (orb.Point, bool) {
+	for j := i + 1; j < len(avx); j++ {
+		if !hasPoint(avx[j]) {
+			continue
+		}
+		if p, err := avxPoint(avx[j]); err == nil {
+			return p, true
+		}
+	}
+	return orb.Point{}, false
 }
 
 func avxPoint(v xAvx) (orb.Point, error) {

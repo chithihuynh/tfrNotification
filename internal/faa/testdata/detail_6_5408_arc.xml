@@ -1,0 +1,212 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  REAL GEOMETRY, captured 2026-09-24 from
+  https://tfr.faa.gov/download/detail_6_5408.xml  (Libby AAF, Arizona)
+
+  The <aseShapes> block below is verbatim. The surrounding NOTAM envelope is
+  abridged, and <abdMergedArea> is omitted entirely, since the point of this
+  fixture is the primitive arc geometry.
+
+  This is the document that broke the parser. The third <Avx> has codeType CWA
+  and carries ONLY geoLatArc/geoLongArc — no geoLat/geoLong of its own. The
+  original parser called avxPoint() on every element before looking at its
+  codeType, so it failed with "geoLat: empty coordinate".
+
+  The real shape is a sector: a straight leg from A to B, then an 8 NM arc from
+  B about the centre, back round to A.
+-->
+<XNOTAM-Update xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="0.1" origin="" created="2026-09-24T10:00:00">
+  <Group>
+    <Add>
+      <Not>
+        <NotUid>
+          <txtNameAcctFac>FDC</txtNameAcctFac>
+          <dateIndexYear>2026</dateIndexYear>
+          <noSeqNo>5408</noSeqNo>
+          <dateIssued>2026-09-23T18:00:00</dateIssued>
+        </NotUid>
+        <dateEffective>2026-09-24T13:00:00</dateEffective>
+        <dateExpire>2026-09-24T23:00:00</dateExpire>
+        <codeTimeZone>UTC</codeTimeZone>
+        <AffLocGroup>
+          <txtNameCity>Libby AAF</txtNameCity>
+          <txtNameUSState>ARIZONA</txtNameUSState>
+        </AffLocGroup>
+        <codeFacility>ZAB</codeFacility>
+        <TfrNot>
+          <codeType>99.7</codeType>
+          <TFRAreaGroup>
+            <aseTFRArea>
+              <AseUid><codeType>RAS</codeType><codeId>24565</codeId></AseUid>
+              <txtName>Area A</txtName>
+              <codeDistVerUpper>HEI</codeDistVerUpper>
+              <valDistVerUpper>8000</valDistVerUpper>
+              <uomDistVerUpper>FT</uomDistVerUpper>
+              <codeDistVerLower>HEI</codeDistVerLower>
+              <valDistVerLower>0</valDistVerLower>
+              <uomDistVerLower>FT</uomDistVerLower>
+              <ScheduleGroup>
+                <dateEffective>2026-09-24T13:00:00</dateEffective>
+                <dateExpire>2026-09-24T23:00:00</dateExpire>
+              </ScheduleGroup>
+            </aseTFRArea>
+            <aseShapes>
+              <AseUid>
+                <codeType>PART</codeType>
+                <codeId>24566</codeId>
+              </AseUid>
+              <Att>
+                <codeWorkHr>NOTAM</codeWorkHr>
+              </Att>
+              <Abd>
+                <AbdUid>
+                  <AseUid>
+                    <codeType>PART</codeType>
+                    <codeId>24566</codeId>
+                  </AseUid>
+                </AbdUid>
+                <txtRmk>24566</txtRmk>
+                <valPredefinedAirspace>false</valPredefinedAirspace>
+                <Avx>
+                  <codeDatum>WGE</codeDatum>
+                  <codeType>GRC</codeType>
+                  <geoLat>31.56805556N</geoLat>
+                  <geoLong>110.19333333W</geoLong>
+                  <Frd>
+                    <FrdUid>
+                      <DpnUid>
+                        <codeId>FHU08</codeId>
+                        <geoLat>31.56805556N</geoLat>
+                        <geoLong>110.19333333W</geoLong>
+                      </DpnUid>
+                    </FrdUid>
+                    <Ain>
+                      <VorUid>
+                        <codeId>FHU</codeId>
+                        <geoLat>31.56805556N</geoLat>
+                        <geoLong>110.19333333W</geoLong>
+                      </VorUid>
+                      <valAngleBrg>086.0</valAngleBrg>
+                    </Ain>
+                    <Din>
+                      <DmeUid>
+                        <codeId>FHU</codeId>
+                        <geoLat>31.56805556N</geoLat>
+                        <geoLong>110.19333333W</geoLong>
+                      </DmeUid>
+                      <valDist>8.4</valDist>
+                      <uomDist>NM</uomDist>
+                    </Din>
+                    <txtRmk>LIBBY</txtRmk>
+                  </Frd>
+                </Avx>
+                <Avx>
+                  <codeDatum>WGE</codeDatum>
+                  <codeType>GRC</codeType>
+                  <geoLat>31.58694444N</geoLat>
+                  <geoLong>110.50555556W</geoLong>
+                  <Frd>
+                    <FrdUid>
+                      <DpnUid>
+                        <codeId>FHU07</codeId>
+                        <geoLat>31.58694444N</geoLat>
+                        <geoLong>110.50555556W</geoLong>
+                      </DpnUid>
+                    </FrdUid>
+                    <Ain>
+                      <VorUid>
+                        <codeId>FHU</codeId>
+                        <geoLat>31.58694444N</geoLat>
+                        <geoLong>110.50555556W</geoLong>
+                      </VorUid>
+                      <valAngleBrg>256.0</valAngleBrg>
+                    </Ain>
+                    <Din>
+                      <DmeUid>
+                        <codeId>FHU</codeId>
+                        <geoLat>31.58694444N</geoLat>
+                        <geoLong>110.50555556W</geoLong>
+                      </DmeUid>
+                      <valDist>7.7</valDist>
+                      <uomDist>NM</uomDist>
+                    </Din>
+                    <txtRmk>LIBBY</txtRmk>
+                  </Frd>
+                </Avx>
+                <Avx>
+                  <codeDatum>WGE</codeDatum>
+                  <codeType>CWA</codeType>
+                  <geoLatArc>31.5775N</geoLatArc>
+                  <geoLongArc>110.34944444W</geoLongArc>
+                  <valRadiusArc>8.0</valRadiusArc>
+                  <uomRadiusArc>NM</uomRadiusArc>
+                  <Frd>
+                    <FrdUid>
+                      <DpnUid>
+                        <codeId>FHU00</codeId>
+                        <geoLat>31.5775N</geoLat>
+                        <geoLong>110.34944444W</geoLong>
+                      </DpnUid>
+                    </FrdUid>
+                    <Ain>
+                      <VorUid>
+                        <codeId>FHU</codeId>
+                        <geoLat>31.5775N</geoLat>
+                        <geoLong>110.34944444W</geoLong>
+                      </VorUid>
+                      <valAngleBrg>146.0</valAngleBrg>
+                    </Ain>
+                    <Din>
+                      <DmeUid>
+                        <codeId>FHU</codeId>
+                        <geoLat>31.5775N</geoLat>
+                        <geoLong>110.34944444W</geoLong>
+                      </DmeUid>
+                      <valDist>0.8</valDist>
+                      <uomDist>NM</uomDist>
+                    </Din>
+                    <txtRmk>LIBBY</txtRmk>
+                  </Frd>
+                </Avx>
+                <Avx>
+                  <codeDatum>WGE</codeDatum>
+                  <codeType>GRC</codeType>
+                  <geoLat>31.56805556N</geoLat>
+                  <geoLong>110.19333333W</geoLong>
+                  <Frd>
+                    <FrdUid>
+                      <DpnUid>
+                        <codeId>FHU08</codeId>
+                        <geoLat>31.56805556N</geoLat>
+                        <geoLong>110.19333333W</geoLong>
+                      </DpnUid>
+                    </FrdUid>
+                    <Ain>
+                      <VorUid>
+                        <codeId>FHU</codeId>
+                        <geoLat>31.56805556N</geoLat>
+                        <geoLong>110.19333333W</geoLong>
+                      </VorUid>
+                      <valAngleBrg>086.0</valAngleBrg>
+                    </Ain>
+                    <Din>
+                      <DmeUid>
+                        <codeId>FHU</codeId>
+                        <geoLat>31.56805556N</geoLat>
+                        <geoLong>110.19333333W</geoLong>
+                      </DmeUid>
+                      <valDist>8.4</valDist>
+                      <uomDist>NM</uomDist>
+                    </Din>
+                    <txtRmk>LIBBY</txtRmk>
+                  </Frd>
+                </Avx>
+              </Abd>
+            </aseShapes>
+          </TFRAreaGroup>
+        </TfrNot>
+        <codeFreeformText>false</codeFreeformText>
+      </Not>
+    </Add>
+  </Group>
+</XNOTAM-Update>

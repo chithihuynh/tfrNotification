@@ -217,6 +217,54 @@ func TestParseArcIsDensified(t *testing.T) {
 	}
 }
 
+// The regression test for the bug live data found: a CWA element that carries
+// only an arc centre, with no geoLat/geoLong of its own. The original parser
+// called avxPoint() on every element before looking at its codeType and failed
+// with "geoLat: empty coordinate", which dropped the whole NOTAM.
+func TestParseArcWithoutOwnVertex(t *testing.T) {
+	tfr := mustParse(t, "detail_6_5408_arc.xml", ListEntry{
+		NotamID: "6/5408", Type: "SECURITY", Facility: "ZAB", State: "AZ",
+	})
+
+	shapes := tfr.AllShapes()
+	if len(shapes) != 1 {
+		t.Fatalf("got %d shapes, want 1", len(shapes))
+	}
+	s := shapes[0]
+	if s.Kind != ShapePolygon {
+		t.Fatalf("shape kind = %v, want polygon", s.Kind)
+	}
+
+	// Two straight vertices plus a densified 8 NM arc: far more than 3 points.
+	if len(s.Ring) < 20 {
+		t.Errorf("ring has %d points; the arc should have been densified into many more",
+			len(s.Ring))
+	}
+	if s.Ring[0] != s.Ring[len(s.Ring)-1] {
+		t.Error("ring is not closed")
+	}
+
+	// Every densified point should sit about 8 NM from the arc centre at
+	// 31.5775N 110.34944W. One degree of latitude is 60 NM.
+	const centerLat, centerLon = 31.5775, -110.34944444
+	arcPoints := 0
+	for _, p := range s.Ring {
+		dLat := (p.Lat() - centerLat) * 60
+		dLon := (p.Lon() - centerLon) * 60 * math.Cos(centerLat*math.Pi/180)
+		d := math.Hypot(dLat, dLon)
+		if d > 7.5 && d < 8.5 {
+			arcPoints++
+		}
+		if d > 9 {
+			t.Errorf("point %v is %.2f NM from the arc centre, further than the 8 NM radius",
+				p, d)
+		}
+	}
+	if arcPoints < 15 {
+		t.Errorf("only %d points sit on the 8 NM arc, want most of them", arcPoints)
+	}
+}
+
 func TestParsePolygonShape(t *testing.T) {
 	tfr := mustParse(t, "detail_6_9003_polygon.xml", ListEntry{NotamID: "6/9003"})
 	s := tfr.AllShapes()[0]
