@@ -1,0 +1,18 @@
+{
+  // Temporal's SDK fails a workflow whose goroutine has not yielded for a
+  // second, on the assumption it has deadlocked. Pausing at a breakpoint takes
+  // far longer than that, so debugging any workflow trips the guard and you get:
+  //
+  //   [TMPRL1101] Potential deadlock detected: workflow goroutine "root"
+  //   didn't yield for over a second
+  //
+  // TEMPORAL_DEBUG disables the detector. This setting applies to the "run test"
+  // and "debug test" codelenses above each test function; launch.json carries
+  // the same variable for F5 runs.
+  //
+  // Safe to leave on for local development. Never set it in production — the
+  // detector is what catches a workflow genuinely blocking a worker.
+  "go.testEnvVars": {
+    "TEMPORAL_DEBUG": "true"
+  }
+}

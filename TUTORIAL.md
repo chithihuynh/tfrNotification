@@ -1909,6 +1909,27 @@ Every one of those corresponds to a bug that is easy to write.
 
 ## What to do when it breaks
 
+**`[TMPRL1101] Potential deadlock detected: workflow goroutine "root" didn't
+yield for over a second`** — while debugging. Not your bug. The SDK fails any
+workflow goroutine that has not yielded within a second, because one that blocks
+ties up a worker slot; sitting at a breakpoint looks identical to that. Set
+`TEMPORAL_DEBUG=true` to disable the detector:
+
+```bash
+TEMPORAL_DEBUG=true go test -v ./internal/workflows/
+```
+
+In VS Code it needs to be in two places, because the codelens and F5 read
+different config. `.vscode/settings.json`:
+
+```json
+{ "go.testEnvVars": { "TEMPORAL_DEBUG": "true" } }
+```
+
+and an `"env"` block in each `launch.json` test configuration. Reload the window
+afterwards. Leave it on locally; never set it in a deployed worker, where the
+detector is a useful guard.
+
 **Non-determinism error.** You changed workflow code while an execution was in
 flight, or you read something that varies. Open the history in the UI and
 compare what it recorded against what your code now decides.
