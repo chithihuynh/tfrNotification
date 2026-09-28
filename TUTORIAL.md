@@ -1310,9 +1310,12 @@ import (
 	"github.com/chithihuynh/tfrNotification/internal/workflows"
 )
 
-// Activity and workflow names. These strings are written into workflow
-// history, so they are wire format: changing one orphans every running
-// execution that referenced the old value.
+// Activity and workflow names.
+//
+// Temporal writes these strings into every workflow's event history, so they
+// are persisted data rather than just code. Renaming the Go CONSTANT is free;
+// changing its STRING VALUE breaks any execution already running, which will
+// resume looking for a name nothing answers to. See the note below.
 const (
 	LifecycleWorkflowType = "TFRLifecycleWorkflow"
 	PostMessageName       = "PostMessage"
@@ -1424,16 +1427,58 @@ nothing.
 returns a channel that closes on SIGINT or SIGTERM, so Ctrl+C shuts the worker
 down cleanly rather than killing it mid-activity.
 
-**Why register by explicit name?** Without the `Name` option the SDK derives it
-from the Go function identifier — so renaming `PostMessage` in Go would silently
-orphan every running workflow that had already scheduled `"PostMessage"`. Naming
-it explicitly decouples the two: rename the Go function freely, keep the string
-fixed.
+### Why the names are strings, and why that matters
 
-The constants exist so the name appears once rather than in both the workflow
-and the worker. Note this only protects you from typos. Changing a constant's
-*value* is still a breaking change for anything in flight, because that string
-is already sitting in their history.
+Without the `Name` option the SDK derives the name from the Go function
+identifier. Passing it explicitly decouples the two, so you can rename the Go
+function freely.
+
+The reason to care is that **these strings get written into workflow history**,
+which makes them persisted data rather than code:
+
+```go
+const PostMessageName = "PostMessage"
+//    └─ Go identifier ┘  └─ string value ┘
+//       internal;           written into history;
+//       rename freely       changing this breaks things
+```
+
+Here is what "breaks things" means concretely. Say a wildfire TFR has been
+running for two weeks. Its history contains:
+
+```
+ActivityTaskScheduled { activityType: "PostMessage" }
+```
+
+You decide that was a bad name, change the value to `"SendMessage"`, and deploy:
+
+1. the new worker registers the activity as `"SendMessage"`
+2. the two-week-old workflow wakes up — a timer fired, or a signal arrived
+3. Temporal replays its history, which says to run `"PostMessage"`
+4. the worker looks up `"PostMessage"` in its registry and does not find it
+5. `unable to find activityType=PostMessage` — the workflow is stuck
+
+It is *orphaned*: still alive, still in the database, referencing a name nothing
+answers to. The same applies to `LifecycleWorkflowType`, which records which
+workflow function to replay.
+
+The nasty part is that **nothing fails at deploy time**. Tests pass, new
+workflows work, and only the old ones break — quietly, whenever they next wake
+up. For a three-week wildfire TFR that could be a fortnight after you shipped.
+
+So what are the constants actually for? Only stopping you from **typo-ing** the
+name in the two places it appears — once in the workflow, once in the worker.
+
+If you genuinely must rename one, register **both** for a while:
+
+```go
+w.RegisterActivityWithOptions(acts.PostMessage,
+	activity.RegisterOptions{Name: "PostMessage"})   // old, for in-flight runs
+w.RegisterActivityWithOptions(acts.PostMessage,
+	activity.RegisterOptions{Name: "SendMessage"})   // new
+```
+
+Deploy that, wait for every old execution to finish, then delete the old line.
 
 > These constants live in `cmd/worker/main.go` for now, which is fine while
 > there is one binary. Part 8 moves them into `internal/activities/contract.go`,
