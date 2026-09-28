@@ -50,7 +50,7 @@ to know where you are.
 - [x] [Part 1 — Your first activity](#part-1--your-first-activity)
 - [x] [Part 2 — Your first workflow](#part-2--your-first-workflow)
   - [The determinism rule, concretely](#the-determinism-rule-concretely)
-- [ ] [Part 3 — The worker](#part-3--the-worker)
+- [x] [Part 3 — The worker](#part-3--the-worker)
 - [ ] [Part 4 — Durable timers](#part-4--durable-timers)
 - [ ] [Part 5 — Signals](#part-5--signals)
   - [Racing a timer against a signal](#racing-a-timer-against-a-signal)
