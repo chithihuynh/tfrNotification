@@ -1467,21 +1467,125 @@ workflow actually decided.
 
 A TFR starts in the future. Post "now ACTIVE" when it does.
 
+The whole of `internal/workflows/lifecycle.go` at the end of this part:
+
 ```go
-if workflow.Now(ctx).Before(in.Snapshot.TFR.Start) {
-    if err := workflow.Sleep(ctx, in.Snapshot.TFR.Start.Sub(workflow.Now(ctx))); err != nil {
-        return err
-    }
+package workflows
+
+import (
+	"time"
+
+	"go.temporal.io/sdk/workflow"
+
+	"github.com/chithihuynh/tfrNotification/internal/activities"
+	"github.com/chithihuynh/tfrNotification/internal/telegram"
+)
+
+type LifecycleInput struct {
+	NotamID  string                 `json:"notam_id"`
+	Snapshot activities.TFRSnapshot `json:"snapshot"`
+
+	// True when the TFR had not started yet at the moment we announced it, so
+	// there is still a start transition to report. See the exercise below.
+	AnnouncedWhilePending bool `json:"announced_while_pending,omitempty"`
 }
-// ... post the ACTIVE message
+
+func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
+	log := workflow.GetLogger(ctx)
+	tfr := in.Snapshot.TFR
+
+	actx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 2 * time.Minute,
+	})
+
+	// --- 1. Announce -------------------------------------------------------
+
+	// Capture this BEFORE the sleep. Afterwards the clock has moved past the
+	// start time and the answer would always be false.
+	now := workflow.Now(ctx).UTC()
+	announcedWhilePending := now.Before(tfr.Start)
+
+	newText := telegram.FormatNew(tfr, now)
+
+	newInput := activities.PostMessageInput{
+		Text: newText,
+	}
+
+	newFuture := workflow.ExecuteActivity(actx, "PostMessage", newInput)
+
+	var newOut activities.PostMessageOutput
+
+	err := newFuture.Get(ctx, &newOut)
+	if err != nil {
+		return err
+	}
+
+	// The first message is the thread root. Every follow-up replies to it.
+	rootMessageID := newOut.MessageID
+
+	log.Info("announced TFR",
+		"notam_id", in.NotamID,
+		"root_message_id", rootMessageID,
+		"pending", announcedWhilePending)
+
+	// --- 2. Wait for the start time ---------------------------------------
+
+	if announcedWhilePending {
+		// How long until it starts?
+		untilStart := tfr.Start.Sub(workflow.Now(ctx))
+
+		log.Info("sleeping until the TFR starts", "duration", untilStart)
+
+		// This is the durable wait. It can be days. See below.
+		err = workflow.Sleep(ctx, untilStart)
+		if err != nil {
+			return err
+		}
+
+		// --- 3. Announce that it is now active ----------------------------
+
+		activeText := telegram.FormatActive(tfr)
+
+		activeInput := activities.PostMessageInput{
+			Text:    activeText,
+			ReplyTo: rootMessageID,
+		}
+
+		activeFuture := workflow.ExecuteActivity(actx, "PostMessage", activeInput)
+
+		var activeOut activities.PostMessageOutput
+
+		err = activeFuture.Get(ctx, &activeOut)
+		if err != nil {
+			return err
+		}
+
+		log.Info("TFR became active",
+			"notam_id", in.NotamID,
+			"message_id", activeOut.MessageID)
+	}
+
+	return nil
+}
 ```
 
-`workflow.Sleep` for five days is genuinely free. The worker does not hold the
-workflow in memory; Temporal records a timer and wakes it when it fires. You can
-shut every worker down for the whole five days, start one back up, and the
-message still goes out.
+Three things to notice.
+
+**`workflow.Sleep` for five days is genuinely free.** No thread is parked. The
+worker does not hold the workflow in memory at all — Temporal records a timer and
+reconstructs the workflow when it fires. You can shut every worker down for the
+whole five days, start one back up, and the message still goes out.
 
 This is the single most useful thing Temporal gives you, and it is one line.
+
+**`ReplyTo: rootMessageID`** threads the follow-up under the announcement. That
+id came back from the first activity and lives in an ordinary local variable —
+which survives a crash because replay re-runs the function and feeds the
+recorded activity result back in.
+
+**`workflow.Sleep` returns an error**, which is easy to skip past. It is
+non-nil if the workflow is cancelled while sleeping, and ignoring it means
+carrying on inside a workflow that has been told to stop.
 
 ### Exercise
 
@@ -1525,58 +1629,108 @@ stops appearing in the list. Something outside the workflow needs to tell it.
 That is a **signal**: an asynchronous message delivered to a running workflow,
 recorded durably in its history.
 
+Declare the name and the payload. Put these at the top of `lifecycle.go` for now:
+
 ```go
+// Signal names are wire format, same as activity names.
 const SignalRemoved = "tfr-removed"
 
+// RemovedSignal is the payload. Like activity inputs, it is serialised to JSON,
+// so it needs tags.
 type RemovedSignal struct {
-    Reason string `json:"reason"`
+	Reason string `json:"reason"`
 }
-
-// inside the workflow
-removedCh := workflow.GetSignalChannel(ctx, SignalRemoved)
-
-var sig RemovedSignal
-removedCh.Receive(ctx, &sig)   // blocks until a signal arrives
 ```
 
-Send one:
+Reading one inside the workflow, in full:
+
+```go
+	// Get the channel this signal name is delivered on. This does not block;
+	// it just hands you the channel.
+	removedCh := workflow.GetSignalChannel(ctx, SignalRemoved)
+
+	// Somewhere to decode into.
+	var removed RemovedSignal
+
+	// THIS blocks — until someone sends the signal. Could be days.
+	removedCh.Receive(ctx, &removed)
+
+	log.Info("TFR was removed", "reason", removed.Reason)
+```
+
+Send one from the CLI:
 
 ```bash
-temporal workflow signal --workflow-id test-1 \
+temporal workflow signal --workflow-id tfr-6_5678 \
   --name tfr-removed --input '{"reason":"gone from the list"}'
 ```
 
 ### Racing a timer against a signal
 
-Blocking on the signal is not what you want — you need *whichever comes first*,
-the expiry timer or a cancellation. In plain Go that is `select`. In workflow
-code it is `workflow.Selector`:
+Blocking on `Receive` is not what you want. You need **whichever comes first** —
+the expiry timer, or a cancellation. In plain Go that is `select`. In workflow
+code it is `workflow.Selector`, written out step by step:
 
 ```go
-timerCtx, cancelTimer := workflow.WithCancel(ctx)
-defer cancelTimer()
+	// 1. A cancellable context just for the timer, so we can release it after.
+	timerCtx, cancelTimer := workflow.WithCancel(ctx)
+	defer cancelTimer()
 
-sel := workflow.NewSelector(ctx)
+	// 2. How long until the TFR expires.
+	untilEnd := tfr.End.Sub(workflow.Now(ctx))
 
-var timerFired, gotRemoved bool
+	// 3. Arm the timer. Like ExecuteActivity, this returns a Future
+	//    immediately rather than blocking.
+	timer := workflow.NewTimer(timerCtx, untilEnd)
 
-sel.AddFuture(workflow.NewTimer(timerCtx, until), func(f workflow.Future) {
-    // A cancelled timer also resolves this future, with an error.
-    // Only a real expiry counts.
-    if f.Get(timerCtx, nil) == nil {
-        timerFired = true
-    }
-})
-sel.AddReceive(removedCh, func(c workflow.ReceiveChannel, _ bool) {
-    c.Receive(ctx, &sig)
-    gotRemoved = true
-})
+	// 4. Flags for which branch actually ran. The callbacks below set these;
+	//    Select itself tells you nothing about which one fired.
+	var timerFired bool
+	var gotRemoved bool
+	var removed RemovedSignal
 
-sel.Select(ctx)   // blocks until exactly one branch fires
+	// 5. Build the selector and add one branch per thing that can happen.
+	sel := workflow.NewSelector(ctx)
+
+	sel.AddFuture(timer, func(f workflow.Future) {
+		// Careful: cancelling a timer ALSO resolves its future, with an error.
+		// Only a nil error means the deadline genuinely arrived.
+		if f.Get(timerCtx, nil) == nil {
+			timerFired = true
+		}
+	})
+
+	sel.AddReceive(removedCh, func(c workflow.ReceiveChannel, _ bool) {
+		c.Receive(ctx, &removed)
+		gotRemoved = true
+	})
+
+	// 6. Block until exactly one branch fires. Its callback runs, then Select
+	//    returns. The other branch does not run.
+	sel.Select(ctx)
+
+	// 7. Release the timer. An abandoned timer stays armed in history, and in a
+	//    loop you would accumulate one per iteration.
+	cancelTimer()
+
+	// 8. Act on whichever happened.
+	switch {
+	case gotRemoved:
+		// post "TFR cancelled"
+	case timerFired:
+		// post "TFR ended"
+	}
 ```
 
-Cancel the timer once you are done with it. An abandoned timer stays armed in
-history, and if you loop you will accumulate them.
+Two things there catch people out.
+
+**The callbacks set flags rather than doing the work.** You *can* post from
+inside a callback, but keeping them tiny and switching afterwards is much easier
+to follow — and it is what makes Part 6's bug visible rather than buried.
+
+**A cancelled timer resolves its future too.** Without the `f.Get(...) == nil`
+check, cancelling the timer would look identical to the deadline arriving, and
+you would post "TFR ended" every time a signal came in.
 
 ### Exercise
 
@@ -1594,37 +1748,131 @@ open for weeks.
 
 Now add a third branch: a `tfr-sync` signal that carries an updated TFR.
 
-Here is the shape I wrote first, and it is wrong:
+Here is the shape I wrote first, written out in full so the bug is visible:
 
 ```go
-func (s *state) waitUntil(...) (done bool, err error) {
-    // ... selector over timer, removed, sync ...
-    if gotRemoved { post cancelled; return true, nil }
-    if gotSync    { handle update;  return false, nil }
-    return false, nil   // timer fired
-}
+// THE BUGGY VERSION. Do not copy this.
+//
+// Returns done=true when the workflow has finished its business and the caller
+// should return.
+func (s *lifecycleState) waitUntil(deadline time.Time) (done bool, err error) {
+	// ... build a selector over the timer, removedCh and syncCh ...
+	sel.Select(ctx)
 
-// caller:
-done, err := s.waitUntil(endTime, ...)
-if err != nil || done { return err }
-post(StepEnded)       // <- reached whenever waitUntil returns done == false
+	if gotRemoved {
+		// post "TFR cancelled"
+		return true, nil     // finished
+	}
+
+	if gotSync {
+		// post "TFR updated"
+		return false, nil    // not finished, keep waiting
+	}
+
+	// The timer fired.
+	return false, nil        // not finished... but for a DIFFERENT reason
+}
 ```
 
-A routine sync signal returns `done == false`, falls through, and posts **"TFR
-ended"** — immediately, on the first poll after the workflow starts. Every TFR
-would be announced and then declared over within five minutes.
-
-The cause is a two-valued return describing a three-valued outcome. The fix is
-to name the third state:
+And the caller:
 
 ```go
+	done, err := s.waitUntil(endTime)
+	if err != nil {
+		return err
+	}
+	if done {
+		return nil
+	}
+
+	// Reached whenever waitUntil returned done == false.
+	post(StepEnded)
+```
+
+Trace a routine sync signal through it. Every poll signals every matched TFR, so
+this happens within five minutes of the workflow starting:
+
+1. `gotSync` is true, so `waitUntil` posts "TFR updated" and returns `false, nil`
+2. the caller sees `done == false`, falls out of the `if`
+3. the caller posts **"TFR ended"**
+
+Every TFR gets announced and then declared over, five minutes later, forever.
+
+The cause is a **two-valued return describing a three-valued outcome**. Both
+"keep waiting" and "the deadline arrived" are `false`, so the caller cannot tell
+them apart.
+
+The fix is to name the third state:
+
+```go
+// waitResult is the outcome of one wait, which decides what the caller does next.
 type waitResult int
 
 const (
-    waitTimer    waitResult = iota // the deadline arrived
-    waitContinue                   // a signal was handled; wait again
-    waitDone                       // the workflow is finished
+	// waitTimer: the deadline arrived (or had already passed).
+	waitTimer waitResult = iota
+	// waitContinue: a signal was handled and the caller should wait again.
+	waitContinue
+	// waitDone: the workflow has said its last word and should return.
+	waitDone
 )
+```
+
+The corrected function:
+
+```go
+func (s *lifecycleState) wait(deadline time.Time) (waitResult, error) {
+	// ... build a selector over the timer, removedCh and syncCh ...
+	sel.Select(ctx)
+
+	switch {
+	case gotRemoved:
+		// post "TFR cancelled"
+		return waitDone, nil
+
+	case gotSync:
+		// post "TFR updated"
+		return waitContinue, nil
+
+	case timerFired:
+		return waitTimer, nil
+
+	default:
+		// The selector resolved without any branch claiming it. Wait again
+		// rather than falsely reporting an end.
+		return waitContinue, nil
+	}
+}
+```
+
+And the corrected caller, where "keep waiting" and "the deadline arrived" are now
+impossible to confuse:
+
+```go
+	for {
+		// A zero deadline arms no timer at all: the permanent-TFR case, where
+		// the workflow waits for a removal signal and nothing else.
+		var deadline time.Time
+		if tfr.HasEnd() {
+			deadline = *tfr.End
+		}
+
+		result, err := s.wait(deadline)
+		if err != nil {
+			return err
+		}
+
+		switch result {
+		case waitDone:
+			return nil
+		case waitContinue:
+			continue
+		}
+
+		// Only waitTimer reaches here.
+		post(StepEnded)
+		return nil
+	}
 ```
 
 Now the caller cannot conflate "keep waiting" with "the deadline passed":
