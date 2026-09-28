@@ -1281,41 +1281,164 @@ randomised, so two replays can take different paths. Sort the keys first.
 
 ## Part 3 — The worker
 
-Create `cmd/worker/main.go`. It needs to build the same dependencies
-`tfrcheck` does, then register and run.
+Create `cmd/worker/main.go`. Here is the whole file, with the dependency wiring
+left for you — you have written it twice already, in `cmd/tfrcheck` and in your
+test helper.
 
 ```go
-c, err := client.Dial(client.Options{
-    HostPort:  cfg.TemporalHostPort,
-    Namespace: cfg.TemporalNamespace,
-})
-if err != nil {
-    return err
-}
-defer c.Close()
+package main
 
-acts := &activities.Activities{ /* ... your deps ... */ }
+import (
+	"log/slog"
+	"os"
 
-w := worker.New(c, cfg.TemporalTaskQueue, worker.Options{})
+	// Embeds the timezone database so America/Denver resolves even on a
+	// container with no system tzdata. Message formatting needs it.
+	_ "time/tzdata"
 
-w.RegisterWorkflowWithOptions(workflows.TFRLifecycleWorkflow,
-    workflow.RegisterOptions{Name: "TFRLifecycleWorkflow"})
-w.RegisterActivityWithOptions(acts.PostMessage,
-    activity.RegisterOptions{Name: "PostMessage"})
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
 
-return w.Run(worker.InterruptCh())
-```
-
-**Register by explicit name.** The default is the Go function name, which means
-renaming a Go function silently orphans every running workflow that referenced
-the old name. Those names are wire format. Put them in constants:
-
-```go
-const (
-    LifecycleWorkflowType = "TFRLifecycleWorkflow"
-    PostMessageName       = "PostMessage"
+	"github.com/chithihuynh/tfrNotification/internal/activities"
+	"github.com/chithihuynh/tfrNotification/internal/config"
+	"github.com/chithihuynh/tfrNotification/internal/faa"
+	"github.com/chithihuynh/tfrNotification/internal/filter"
+	"github.com/chithihuynh/tfrNotification/internal/geo"
+	"github.com/chithihuynh/tfrNotification/internal/telegram"
+	"github.com/chithihuynh/tfrNotification/internal/workflows"
 )
+
+// Activity and workflow names. These strings are written into workflow
+// history, so they are wire format: changing one orphans every running
+// execution that referenced the old value.
+const (
+	LifecycleWorkflowType = "TFRLifecycleWorkflow"
+	PostMessageName       = "PostMessage"
+	FetchAndFilterName    = "FetchAndFilterTFRs"
+)
+
+// main does nothing but report failure. The real work is in run(), because
+// os.Exit skips deferred calls — including the c.Close() below.
+func main() {
+	if err := run(); err != nil {
+		slog.Error("worker exited with error", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, warnings, err := config.Load()
+	if err != nil {
+		return err
+	}
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	slog.SetDefault(log)
+	for _, w := range warnings {
+		log.Warn(w)
+	}
+
+	telegram.SetRegionLabel(cfg.RegionLabel)
+
+	// --- your dependencies -------------------------------------------------
+	// Same construction as cmd/tfrcheck: the region (front_range mode only),
+	// an faa.Client, a faa.DetailCache, and a filter.Filter. Then pick a
+	// telegram.Poster: NewDryRunClient when cfg.DryRun, else NewClient.
+	var region *geo.Region
+	if cfg.FilterMode == config.FilterFrontRange {
+		region, err = geo.LoadRegion(cfg.RegionGeoJSONPath, cfg.RegionBufferNM)
+		if err != nil {
+			return err
+		}
+	}
+
+	faaClient := faa.NewClient()
+	cache := faa.NewDetailCache(faaClient, faa.DefaultCacheTTL)
+
+	f, err := filter.New(cfg.FilterMode, region, cache)
+	if err != nil {
+		return err
+	}
+
+	var poster telegram.Poster
+	if cfg.DryRun {
+		log.Warn("DRY_RUN is enabled: messages will be logged, not posted")
+		poster = telegram.NewDryRunClient(log)
+	} else {
+		poster = telegram.NewClient(cfg.TelegramBotToken, cfg.TelegramChannelID, log)
+	}
+
+	// --- connect to Temporal ----------------------------------------------
+	c, err := client.Dial(client.Options{
+		HostPort:  cfg.TemporalHostPort,
+		Namespace: cfg.TemporalNamespace,
+	})
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	acts := &activities.Activities{
+		Telegram: poster,
+		FAA:      faaClient,
+		Filter:   f,
+	}
+
+	// --- register and run -------------------------------------------------
+	w := worker.New(c, cfg.TemporalTaskQueue, worker.Options{})
+
+	w.RegisterWorkflowWithOptions(workflows.TFRLifecycleWorkflow,
+		workflow.RegisterOptions{Name: LifecycleWorkflowType})
+
+	w.RegisterActivityWithOptions(acts.PostMessage,
+		activity.RegisterOptions{Name: PostMessageName})
+	w.RegisterActivityWithOptions(acts.FetchAndFilterTFRs,
+		activity.RegisterOptions{Name: FetchAndFilterName})
+
+	log.Info("worker starting",
+		"task_queue", cfg.TemporalTaskQueue,
+		"filter_mode", cfg.FilterMode,
+		"dry_run", cfg.DryRun)
+
+	// Blocks until SIGINT or SIGTERM. InterruptCh handles the signals and
+	// returns the <-chan interface{} that Run expects.
+	return w.Run(worker.InterruptCh())
+}
 ```
+
+Four things in there are new.
+
+**`client.Dial`** opens a gRPC connection to the server. `defer c.Close()` is why
+`main` delegates to `run` — `os.Exit` would skip it.
+
+**`worker.New(c, taskQueue, ...)`** creates the worker and binds it to a task
+queue. Nothing is registered yet.
+
+**`Register…WithOptions`** fills the registry that maps names to functions. This
+is what makes the `"PostMessage"` string in your workflow resolve to the method
+you wrote in Part 1. Until this line exists, your real activity is wired to
+nothing.
+
+**`w.Run(worker.InterruptCh())`** starts polling and blocks. `InterruptCh`
+returns a channel that closes on SIGINT or SIGTERM, so Ctrl+C shuts the worker
+down cleanly rather than killing it mid-activity.
+
+**Why register by explicit name?** Without the `Name` option the SDK derives it
+from the Go function identifier — so renaming `PostMessage` in Go would silently
+orphan every running workflow that had already scheduled `"PostMessage"`. Naming
+it explicitly decouples the two: rename the Go function freely, keep the string
+fixed.
+
+The constants exist so the name appears once rather than in both the workflow
+and the worker. Note this only protects you from typos. Changing a constant's
+*value* is still a breaking change for anything in flight, because that string
+is already sitting in their history.
+
+> These constants live in `cmd/worker/main.go` for now, which is fine while
+> there is one binary. Part 8 moves them into `internal/activities/contract.go`,
+> because the poller's activities need them too and a `cmd/` package cannot be
+> imported.
 
 ### Checkpoint
 
