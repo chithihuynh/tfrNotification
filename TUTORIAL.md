@@ -39,7 +39,7 @@ to know where you are.
 - [x] [`context.Context`](#contextcontext)
 - [ ] [`defer`](#defer)
 - [ ] [Slices and maps](#slices-and-maps)
-- [ ] [Named types and `iota`](#named-types-and-iota)
+- [x] [Named types, `const` blocks and `iota`](#named-types-const-blocks-and-iota)
 - [ ] [Goroutines, channels and `select`](#goroutines-channels-and-select)
 - [ ] [Struct embedding](#struct-embedding)
 - [ ] [Tests](#tests)
@@ -784,7 +784,7 @@ Part 7 checks whether a step was already published.
 order every time. In workflow code that's non-determinism — two replays could
 take different paths. Sort the keys first, or use a slice.
 
-### Named types and `iota`
+### Named types, `const` blocks and `iota`
 
 You can define a type over an existing one to make code self-documenting:
 
@@ -792,24 +792,123 @@ You can define a type over an existing one to make code self-documenting:
 type Step string
 
 const (
-    StepNew    Step = "new"
-    StepActive Step = "active"
+	StepNew    Step = "new"
+	StepActive Step = "active"
 )
 ```
 
-Now a function taking a `Step` can't be passed an arbitrary string by accident.
+Now a function taking a `Step` cannot be handed an arbitrary string variable by
+accident, and its signature says what it wants. `config.FilterMode` and
+`telegram.Step` both work this way — underneath they are plain strings.
 
-`iota` makes numbered constants, which you'll use in Part 6:
+#### Why `const` rather than `var`
+
+A package-level `var` can be reassigned by anything in the package:
+
+```go
+var PostMessageName = "PostMessage"
+PostMessageName = "oops"       // compiles. breaks the registry at run time.
+```
+
+```go
+const PostMessageName = "PostMessage"
+PostMessageName = "oops"       // compile error
+```
+
+For anything that is wire format, that guarantee is the point. It also tells a
+reader "this is fixed", so they do not go hunting for where it gets set.
+
+`const` only holds things computable at **compile time** — numbers, strings,
+booleans, and arithmetic over them. No slices, maps or function calls. Both sides
+of that show up in this repo:
+
+```go
+const MinPollInterval = 5 * time.Minute          // fine: time.Minute is a constant
+const ListURL = "https://tfr.faa.gov/tfrapi/exportTfrList"
+
+var usStates = map[string]string{"COLORADO": "CO"}   // MUST be var: maps are built at run time
+var emojiRules = []emojiRule{ /* ... */ }            // MUST be var: so are slices
+```
+
+#### Why group them in a block
+
+Three reasons, in order of importance:
+
+1. **Grouping.** The values are one concept, and a block says so.
+2. **`iota` requires it.** It counts lines *within a block*.
+3. **Expression inheritance.** A line with no `=` repeats the previous line's
+   expression — and that only happens inside a block.
+
+#### `iota`
+
+A counter that starts at 0 and increments once per line:
 
 ```go
 type waitResult int
 
 const (
-    waitTimer    waitResult = iota   // 0
-    waitContinue                     // 1
-    waitDone                         // 2
+	waitTimer    waitResult = iota   // 0
+	waitContinue                     // 1
+	waitDone                         // 2
 )
 ```
+
+`waitContinue` and `waitDone` have no `=` and no type. They get values through
+reason 3 above — Go reads the block as though you had written:
+
+```go
+const (
+	waitTimer    waitResult = iota   // iota is 0
+	waitContinue waitResult = iota   // iota is 1
+	waitDone     waitResult = iota   // iota is 2
+)
+```
+
+The same expression on every line, evaluating differently because `iota` counts
+lines.
+
+**Two things are true at once here, and they are easy to conflate:**
+
+| | Where it applies |
+|---|---|
+| `iota` | **only inside** the const block — it is a line counter for that block |
+| the constants | everywhere in the package, for the rest of the program |
+
+`iota` is compile-time scaffolding. Once the block compiles you have three
+ordinary constants — `0`, `1`, `2`, typed `waitResult` — usable from any function
+in the package. `iota` leaves no trace. (Lowercase keeps them package-only;
+capitalise to export them.)
+
+The point is usually that **the specific numbers do not matter**, only that they
+differ. `iota` says "number these for me", so inserting a value in the middle
+renumbers everything below automatically.
+
+Which is also why `Step` uses strings instead. There the value *does* matter — it
+becomes an idempotency key stored in workflow state. **Never use `iota` for
+anything persisted**, or inserting a line silently changes what every stored
+number means.
+
+**Two gotchas.** `iota` resets to 0 in each new block:
+
+```go
+const ( a = iota )   // 0
+const ( b = iota )   // 0 again, not 1
+```
+
+And the zero value is the first constant, so `var r waitResult` gives you
+`waitTimer` — "the deadline arrived", which is exactly the wrong default in Part
+6. The usual defence is to burn zero:
+
+```go
+const (
+	_            waitResult = iota   // 0 unused
+	waitTimer                        // 1
+	waitContinue                     // 2
+	waitDone                         // 3
+)
+```
+
+The `_` line still counts toward `iota`, which is what makes that work.
 
 ### Goroutines, channels and `select`
 
