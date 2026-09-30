@@ -51,7 +51,7 @@ to know where you are.
 - [x] [Part 2 — Your first workflow](#part-2--your-first-workflow)
   - [The determinism rule, concretely](#the-determinism-rule-concretely)
 - [x] [Part 3 — The worker](#part-3--the-worker)
-- [ ] [Part 4 — Durable timers](#part-4--durable-timers)
+- [x] [Part 4 — Durable timers](#part-4--durable-timers)
 - [ ] [Part 5 — Signals](#part-5--signals)
   - [Racing a timer against a signal](#racing-a-timer-against-a-signal)
 
@@ -1737,31 +1737,48 @@ Handle the TFR that is *already* active when you first see it — a wildfire tha
 has been burning for a week. It should get the announcement, but not a separate
 "now ACTIVE" message, because the announcement already said "In effect now".
 
-**This is where I got it wrong.** My first version was:
+**This is where I got it wrong.** My first version asked the wrong question:
 
 ```go
-if !posted(StepActive) && tfr.IsActiveAt(workflow.Now(ctx)) {
-    post(StepActive)   // WRONG
+// WRONG
+if in.Snapshot.TFR.IsActiveAt(workflow.Now(ctx).UTC()) {
+	// post the ACTIVE message
 }
 ```
 
-which posts ACTIVE for any TFR that is currently active, including one that was
-already active before we ever saw it. Real output from that bug:
+"Is it active *now*?" is true for any TFR currently in force — including one that
+was already burning before we ever saw it. Real output from that bug:
 
 ```
 🔥 New TFR — Front Range ... Status: In effect now (since Mon Sep 14, 6:00 AM MDT)
 🟢 TFR now ACTIVE — Pagosa Springs, CO          <- says the same thing twice
 ```
 
-The fix is to record, *at announcement time*, whether there was still a
-transition coming:
+The right question is "was there still a transition coming when we announced
+it?" — which you have to record *at announcement time*:
 
 ```go
-announcedWhilePending := workflow.Now(ctx).Before(tfr.Start)
+now := workflow.Now(ctx).UTC()
+announcedWhilePending := now.Before(in.Snapshot.TFR.Start)
 ```
 
-and gate the ACTIVE message on that. Capturing it later does not work, because
-by then the clock has moved past the start.
+and then gate the ACTIVE message on that:
+
+```go
+if announcedWhilePending {
+	// sleep, then post the ACTIVE message
+}
+```
+
+Capturing it later does not work, because by then the clock has moved past the
+start time and the answer is always false. Like remembering whether it was
+raining when you left the house — standing in the rain later tells you nothing
+about earlier.
+
+> The reference implementation writes this as
+> `if s.announcedWhilePending && !s.posted(telegram.StepActive)`. That second
+> check is idempotency tracking from Part 7 and does not exist yet — ignore it
+> until then. At this stage the boolean alone is the whole fix.
 
 ---
 
