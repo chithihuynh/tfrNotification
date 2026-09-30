@@ -1790,108 +1790,234 @@ stops appearing in the list. Something outside the workflow needs to tell it.
 That is a **signal**: an asynchronous message delivered to a running workflow,
 recorded durably in its history.
 
-Declare the name and the payload. Put these at the top of `lifecycle.go` for now:
+Send one from the CLI like this — you will use it to test:
+
+```bash
+temporal workflow signal --workflow-id test-soon \
+  --name tfr-removed --input '{"reason":"gone from the list"}'
+```
+
+### Waiting for whichever comes first
+
+Part 4 you knew exactly when to wake up, so one `workflow.Sleep` did the job.
+Here you do **not** know whether a cancellation will arrive, or when. You need
+whichever happens first: the expiry timer, or the signal.
+
+In plain Go that is `select`. In workflow code it is `workflow.Selector`.
+
+Here is the whole of `internal/workflows/lifecycle.go` at the end of this part:
 
 ```go
-// Signal names are wire format, same as activity names.
+package workflows
+
+import (
+	"time"
+
+	"go.temporal.io/sdk/workflow"
+
+	"github.com/chithihuynh/tfrNotification/internal/activities"
+	"github.com/chithihuynh/tfrNotification/internal/telegram"
+)
+
+// SignalRemoved is sent when the NOTAM has dropped out of the FAA list, meaning
+// it was cancelled or has already ended. Signal names are wire format, exactly
+// like activity names.
 const SignalRemoved = "tfr-removed"
 
-// RemovedSignal is the payload. Like activity inputs, it is serialised to JSON,
+// RemovedSignal is the payload. Like an activity input it is serialised to JSON,
 // so it needs tags.
 type RemovedSignal struct {
 	Reason string `json:"reason"`
 }
-```
 
-Reading one inside the workflow, in full:
+type LifecycleInput struct {
+	NotamID  string                 `json:"notam_id"`
+	Snapshot activities.TFRSnapshot `json:"snapshot"`
+}
 
-```go
-	// Get the channel this signal name is delivered on. This does not block;
-	// it just hands you the channel.
+func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
+	log := workflow.GetLogger(ctx)
+	tfr := in.Snapshot.TFR
+
+	actx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 2 * time.Minute,
+	})
+
+	// Get the signal channel BEFORE anything else. A signal that arrives while
+	// we are still posting is buffered on this channel, so as long as the
+	// channel exists we cannot miss one.
 	removedCh := workflow.GetSignalChannel(ctx, SignalRemoved)
 
-	// Somewhere to decode into.
-	var removed RemovedSignal
+	// --- 1. Announce -------------------------------------------------------
 
-	// THIS blocks — until someone sends the signal. Could be days.
-	removedCh.Receive(ctx, &removed)
+	now := workflow.Now(ctx).UTC()
+	announcedWhilePending := now.Before(tfr.Start)
 
-	log.Info("TFR was removed", "reason", removed.Reason)
-```
+	newInput := activities.PostMessageInput{
+		Text: telegram.FormatNew(tfr, now),
+	}
 
-Send one from the CLI:
+	newFuture := workflow.ExecuteActivity(actx, "PostMessage", newInput)
 
-```bash
-temporal workflow signal --workflow-id tfr-6_5678 \
-  --name tfr-removed --input '{"reason":"gone from the list"}'
-```
+	var newOut activities.PostMessageOutput
 
-### Racing a timer against a signal
+	err := newFuture.Get(ctx, &newOut)
+	if err != nil {
+		return err
+	}
 
-Blocking on `Receive` is not what you want. You need **whichever comes first** —
-the expiry timer, or a cancellation. In plain Go that is `select`. In workflow
-code it is `workflow.Selector`, written out step by step:
+	// The first message is the thread root. Every follow-up replies to it.
+	rootMessageID := newOut.MessageID
 
-```go
-	// 1. A cancellable context just for the timer, so we can release it after.
+	log.Info("announced TFR",
+		"notam_id", in.NotamID,
+		"message_id", rootMessageID,
+		"pending", announcedWhilePending)
+
+	// --- 2. Wait for the start time, then say it is active -----------------
+
+	if announcedWhilePending {
+		untilStart := tfr.Start.Sub(workflow.Now(ctx))
+
+		log.Info("sleeping until the TFR starts", "duration", untilStart)
+
+		err = workflow.Sleep(ctx, untilStart)
+		if err != nil {
+			return err
+		}
+
+		activeInput := activities.PostMessageInput{
+			Text:    telegram.FormatActive(tfr),
+			ReplyTo: rootMessageID,
+		}
+
+		activeFuture := workflow.ExecuteActivity(actx, "PostMessage", activeInput)
+
+		var activeOut activities.PostMessageOutput
+
+		err = activeFuture.Get(ctx, &activeOut)
+		if err != nil {
+			return err
+		}
+
+		log.Info("TFR became active",
+			"notam_id", in.NotamID,
+			"message_id", activeOut.MessageID,
+			"reply_to", rootMessageID)
+	}
+
+	// --- 3. Wait for the end, or for a cancellation ------------------------
+
+	// A cancellable context just for the timer, so it can be released
+	// afterwards rather than left armed.
 	timerCtx, cancelTimer := workflow.WithCancel(ctx)
 	defer cancelTimer()
 
-	// 2. How long until the TFR expires.
-	untilEnd := tfr.End.Sub(workflow.Now(ctx))
+	sel := workflow.NewSelector(ctx)
 
-	// 3. Arm the timer. Like ExecuteActivity, this returns a Future
-	//    immediately rather than blocking.
-	timer := workflow.NewTimer(timerCtx, untilEnd)
-
-	// 4. Flags for which branch actually ran. The callbacks below set these;
-	//    Select itself tells you nothing about which one fired.
+	// Flags the callbacks below set. Select itself does not tell you which
+	// branch ran, so the callbacks have to record it.
 	var timerFired bool
 	var gotRemoved bool
 	var removed RemovedSignal
 
-	// 5. Build the selector and add one branch per thing that can happen.
-	sel := workflow.NewSelector(ctx)
+	// Only arm a timer if the TFR actually has an end time. A wildfire filed
+	// "until further notice" has End == nil, so it waits on the signal alone
+	// and stays open for as long as the fire burns.
+	if tfr.HasEnd() {
+		untilEnd := tfr.End.Sub(workflow.Now(ctx))
 
-	sel.AddFuture(timer, func(f workflow.Future) {
-		// Careful: cancelling a timer ALSO resolves its future, with an error.
-		// Only a nil error means the deadline genuinely arrived.
-		if f.Get(timerCtx, nil) == nil {
-			timerFired = true
-		}
-	})
+		log.Info("waiting for the TFR to end", "duration", untilEnd)
+
+		// Like ExecuteActivity, NewTimer returns a Future immediately.
+		timer := workflow.NewTimer(timerCtx, untilEnd)
+
+		sel.AddFuture(timer, func(f workflow.Future) {
+			// Careful: CANCELLING a timer also resolves its future, with an
+			// error. Only a nil error means the deadline genuinely arrived.
+			if f.Get(timerCtx, nil) == nil {
+				timerFired = true
+			}
+		})
+	} else {
+		log.Info("TFR has no end time; waiting for removal only",
+			"notam_id", in.NotamID)
+	}
 
 	sel.AddReceive(removedCh, func(c workflow.ReceiveChannel, _ bool) {
 		c.Receive(ctx, &removed)
 		gotRemoved = true
 	})
 
-	// 6. Block until exactly one branch fires. Its callback runs, then Select
-	//    returns. The other branch does not run.
+	// Blocks until exactly one branch fires. Its callback runs, then Select
+	// returns. The other branch does not run. This wait can be weeks.
 	sel.Select(ctx)
 
-	// 7. Release the timer. An abandoned timer stays armed in history, and in a
-	//    loop you would accumulate one per iteration.
+	// Release the timer so it does not stay armed in history.
 	cancelTimer()
 
-	// 8. Act on whichever happened.
+	// --- 4. Say how it finished --------------------------------------------
+
+	var closingText string
+
 	switch {
 	case gotRemoved:
-		// post "TFR cancelled"
+		closingText = telegram.FormatCancelled(tfr)
+		log.Info("TFR removed from the FAA list",
+			"notam_id", in.NotamID, "reason", removed.Reason)
+
 	case timerFired:
-		// post "TFR ended"
+		closingText = telegram.FormatEnded(tfr)
+		log.Info("TFR reached its end time", "notam_id", in.NotamID)
+
+	default:
+		// Select returned without either branch claiming it, which normally
+		// means the workflow itself was cancelled.
+		log.Warn("selector resolved with no branch", "notam_id", in.NotamID)
+		closingText = telegram.FormatEnded(tfr)
 	}
+
+	closingInput := activities.PostMessageInput{
+		Text:    closingText,
+		ReplyTo: rootMessageID,
+	}
+
+	closingFuture := workflow.ExecuteActivity(actx, "PostMessage", closingInput)
+
+	var closingOut activities.PostMessageOutput
+
+	err = closingFuture.Get(ctx, &closingOut)
+	if err != nil {
+		return err
+	}
+
+	log.Info("TFR lifecycle complete",
+		"notam_id", in.NotamID,
+		"message_id", closingOut.MessageID)
+
+	return nil
+}
 ```
 
-Two things there catch people out.
+Four things in there are worth pausing on.
+
+**Get the signal channel early.** `GetSignalChannel` does not block — it just
+hands you the channel. Signals that arrive before you look at it are buffered,
+so creating it at the top means nothing is lost while the first post is in
+flight.
 
 **The callbacks set flags rather than doing the work.** You *can* post from
-inside a callback, but keeping them tiny and switching afterwards is much easier
-to follow — and it is what makes Part 6's bug visible rather than buried.
+inside a callback, but keeping them tiny and switching afterwards is far easier
+to follow — and it is what makes Part 6's bug visible instead of buried.
 
 **A cancelled timer resolves its future too.** Without the `f.Get(...) == nil`
 check, cancelling the timer would look identical to the deadline arriving, and
-you would post "TFR ended" every time a signal came in.
+you would post "TFR ended" on every signal.
+
+**`if tfr.HasEnd()`** is the branch that matters most. `tfr.End` is a
+`*time.Time`, so dereferencing it when it is nil panics. A wildfire has no end
+time, arms no timer, and waits on the signal alone — possibly for weeks. That is
+the case Temporal exists for.
 
 ### Exercise
 
