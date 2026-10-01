@@ -1631,7 +1631,7 @@ type LifecycleInput struct {
 
 	// True when the TFR had not started yet at the moment we announced it, so
 	// there is still a start transition to report. See the exercise below.
-	AnnouncedWhilePending bool `json:"announced_while_pending,omitempty"`
+	AnnouncedBeforeStart bool `json:"announced_before_start,omitempty"`
 }
 
 func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
@@ -1644,10 +1644,14 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 
 	// --- 1. Announce -------------------------------------------------------
 
-	// Capture this BEFORE the sleep. Afterwards the clock has moved past the
-	// start time and the answer would always be false.
 	now := workflow.Now(ctx).UTC()
-	announcedWhilePending := now.Before(tfr.Start)
+
+	// Had the TFR not started yet at the moment we announced it? If so there is
+	// a start transition still coming, which deserves its own message.
+	//
+	// Capture this BEFORE the sleep. Afterwards the clock has moved past the
+	// start time and re-asking would always answer no.
+	announcedBeforeStart := now.Before(tfr.Start)
 
 	newText := telegram.FormatNew(tfr, now)
 
@@ -1670,11 +1674,11 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 	log.Info("announced TFR",
 		"notam_id", in.NotamID,
 		"root_message_id", rootMessageID,
-		"pending", announcedWhilePending)
+		"before_start", announcedBeforeStart)
 
 	// --- 2. Wait for the start time ---------------------------------------
 
-	if announcedWhilePending {
+	if announcedBeforeStart {
 		// How long until it starts?
 		untilStart := tfr.Start.Sub(workflow.Now(ctx))
 
@@ -1759,13 +1763,13 @@ it?" — which you have to record *at announcement time*:
 
 ```go
 now := workflow.Now(ctx).UTC()
-announcedWhilePending := now.Before(in.Snapshot.TFR.Start)
+announcedBeforeStart := now.Before(in.Snapshot.TFR.Start)
 ```
 
 and then gate the ACTIVE message on that:
 
 ```go
-if announcedWhilePending {
+if announcedBeforeStart {
 	// sleep, then post the ACTIVE message
 }
 ```
@@ -1776,7 +1780,7 @@ raining when you left the house — standing in the rain later tells you nothing
 about earlier.
 
 > The reference implementation writes this as
-> `if s.announcedWhilePending && !s.posted(telegram.StepActive)`. That second
+> `if s.announcedBeforeStart && !s.posted(telegram.StepActive)`. That second
 > check is idempotency tracking from Part 7 and does not exist yet — ignore it
 > until then. At this stage the boolean alone is the whole fix.
 
@@ -1851,7 +1855,10 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 	// --- 1. Announce -------------------------------------------------------
 
 	now := workflow.Now(ctx).UTC()
-	announcedWhilePending := now.Before(tfr.Start)
+
+	// Had the TFR not started yet when we announced it? Captured here because
+	// after the sleep below the clock is past the start time.
+	announcedBeforeStart := now.Before(tfr.Start)
 
 	newInput := activities.PostMessageInput{
 		Text: telegram.FormatNew(tfr, now),
@@ -1872,11 +1879,11 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 	log.Info("announced TFR",
 		"notam_id", in.NotamID,
 		"message_id", rootMessageID,
-		"pending", announcedWhilePending)
+		"before_start", announcedBeforeStart)
 
 	// --- 2. Wait for the start time, then say it is active -----------------
 
-	if announcedWhilePending {
+	if announcedBeforeStart {
 		untilStart := tfr.Start.Sub(workflow.Now(ctx))
 
 		log.Info("sleeping until the TFR starts", "duration", untilStart)
