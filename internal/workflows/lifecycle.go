@@ -110,16 +110,88 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 	timerCtx, cancelTimer := workflow.WithCancel(ctx)
 	defer cancelTimer()
 
+	sel := workflow.NewSelector(ctx)
+
 	// Flag the callbacks below set. Select itself does not tell you which
 	// branch ran, so the callbacks have to record it.
 	var timerFired bool
-	var gotRenived bool
+	var gotRemoved bool
 	var removed RemovedSignal
 
 	// Only arm a timer if the TFR actually has end time. A wildfire filed
 	// "until further notice" has End == nil, so it waits on the signal alone
-	// and stays open for as longa s the fire burns.
-	//
+	// and stays open for as long as the fire burns.
+	if tfr.HasEnd() {
+		untilEnd := tfr.End.Sub(workflow.Now(ctx))
+
+		log.Info("waiting for the TFR to end", "duration", untilEnd)
+
+		// Like ExecuteActivity, NewTimer returns a Future immediately
+		timer := workflow.NewTimer(timerCtx, untilEnd)
+
+		sel.AddFuture(timer, func(f workflow.Future) {
+			// Careful: CANCELLING a timer also resolves its future, with an
+			// error. Only a nil error means the deadline genuienly arrived.
+			if f.Get(timerCtx, nil) == nil {
+				timerFired = true
+			}
+		})
+	} else {
+		log.Info("TFR has no end time; waiting for removal only", "notam_id", in.NotamID)
+	}
+
+	sel.AddReceive(removedCh, func(c workflow.ReceiveChannel, _ bool) {
+		c.Receive(ctx, &removed)
+		gotRemoved = true
+	})
+
+	// Blocks until exactly one branch fires. Its callback runs, then Select
+	// returns. The other branch does not run. This wait can be weeks.
+	sel.Select(ctx) //[???] What values can this be? Like what are the channels that can be selected here? End time or cancellled?
+
+	// Release the timer so it does not stay armed in history.
+	cancelTimer()
+
+	// --- 4. Say how it finished --------------------------------------------
+
+	var closingText string
+
+	switch {
+	case gotRemoved:
+		closingText = telegram.FormatCancelled(tfr)
+		log.Info("TFR removed from the FAA list",
+			"notam_id", in.NotamID,
+			"reason", removed.Reason)
+
+	case timerFired:
+		closingText = telegram.FormatEnded(tfr)
+		log.Info("TFR reached its end time", "notam_id", in.NotamID)
+
+	default:
+		// Select returned without either branch claiming it, which normally
+		// means the workflow itself was cancelled.
+		log.Warn("selector resolved with no branch", "notam_id", in.NotamID)
+		closingText = telegram.FormatEnded(tfr)
+	}
+
+	closingInput := activities.PostMessageInput{
+		Text:    closingText,
+		ReplyTo: rootMessageID,
+	}
+
+	closingFuture := workflow.ExecuteActivity(actx, "PostMessage", closingInput)
+
+	var closingOut activities.PostMessageOutput
+
+	err = closingFuture.Get(ctx, &closingOut)
+	if err != nil {
+		return err
+	}
+
+	log.Info("TFR lifecycle completed",
+		"notam_id", in.NotamID,
+		"message_id", closingOut.MessageID)
 
 	return nil
+
 }
