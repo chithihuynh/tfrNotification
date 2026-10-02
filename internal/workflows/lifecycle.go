@@ -137,34 +137,6 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 			log.Info("TFR became active", "notam_id", in.NotamID, "message_id", activeOut.MessageID, "reply_to", rootMessageID)
 		}
 
-		// log.Info(
-		// 	"sleeping until the TFR starts",
-		// 	"duration", untilStart)
-
-		// err = workflow.Sleep(ctx, untilStart)
-		// if err != nil {
-		// 	return err
-		// }
-
-		// activeText := telegram.FormatActive(in.Snapshot.TFR)
-		// activeInput := activities.PostMessageInput{
-		// 	Text:    activeText,
-		// 	ReplyTo: rootMessageID, // thread under the annoucement
-		// }
-		// activeFuture := workflow.ExecuteActivity(actx, "PostMessage", activeInput)
-
-		// var activeOut activities.PostMessageOutput
-		// err = activeFuture.Get(ctx, &activeOut)
-		// if err != nil {
-		// 	return err
-		// }
-
-		// log.Info(
-		// 	"TFR became active",
-		// 	"notam_id", in.NotamID,
-		// 	"message_id", activeOut.MessageID,
-		// 	"reply_to", newOut.MessageID)
-
 	}
 
 	// --- 3. Wait for the end, or for a cancellation ------------------------
