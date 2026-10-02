@@ -87,7 +87,8 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 		var removedWhileWaiting bool
 
 		startSel := workflow.NewSelector(ctx)
-		startSel.AddFuture(startTimer, func(f workflow.Future) {
+		// The selector hands back the future this branch is watching. f == startTimer.
+		startSel.AddFuture(startTimer, func(f workflow.Future) { // f is startTimer
 			if f.Get(startCtx, nil) == nil {
 				reachedStart = true
 			}
