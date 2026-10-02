@@ -224,9 +224,9 @@ func TestOverlapPolygonContainingRegion(t *testing.T) {
 
 func TestSegmentsIntersect(t *testing.T) {
 	cases := []struct {
-		name                   string
-		a1, a2, b1, b2         orb.Point
-		want                   bool
+		name           string
+		a1, a2, b1, b2 orb.Point
+		want           bool
 	}{
 		{"crossing X", orb.Point{0, 0}, orb.Point{2, 2}, orb.Point{0, 2}, orb.Point{2, 0}, true},
 		{"parallel apart", orb.Point{0, 0}, orb.Point{2, 0}, orb.Point{0, 1}, orb.Point{2, 1}, false},

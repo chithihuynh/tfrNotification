@@ -35,8 +35,12 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 
 	// Get the signal channel BEFORE anything else. A signal that arrives while
 	// we are still posting is buffered on this channel, so as long as the
-	// channel exits we cannot miss one.
+	// channel exists we cannot miss one.
 	removedCh := workflow.GetSignalChannel(ctx, SignalRemoved)
+
+	// Whichever wait receives the sigal decodes into this. Declared up here
+	// because both the start wait and the end wait need it.
+	var removed RemovedSignal
 
 	// --- 1. Announce -------------------------------------------------------
 	now := workflow.Now(ctx).UTC()
@@ -72,41 +76,101 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 	// --- 2. Wait for the start time, then say it is active -----------------
 
 	if announcedBeforeStart {
-		untilStart := in.Snapshot.TFR.Start.Sub(workflow.Now(ctx))
+		untilStart := tfr.Start.Sub(workflow.Now(ctx))
 
-		log.Info(
-			"sleeping until the TFR starts",
-			"duration", untilStart)
+		log.Info("waiting for the TFR to start", "duration", untilStart)
 
-		err = workflow.Sleep(ctx, untilStart)
-		if err != nil {
-			return err
+		startCtx, cancelStart := workflow.WithCancel(ctx)
+		startTimer := workflow.NewTimer(startCtx, untilStart)
+
+		var reachedStart bool
+		var removedWhileWaiting bool
+
+		startSel := workflow.NewSelector(ctx)
+		startSel.AddFuture(startTimer, func(f workflow.Future) {
+			if f.Get(startCtx, nil) == nil {
+				reachedStart = true
+			}
+		})
+
+		startSel.AddReceive(removedCh, func(c workflow.ReceiveChannel, _ bool) {
+			c.Receive(ctx, &removed)
+			removedWhileWaiting = true
+		})
+
+		// This is the wait. Nothing else is needed.
+		startSel.Select(ctx)
+		cancelStart()
+
+		if removedWhileWaiting {
+			// Cancelled before it ever started. Post and stop - there is no
+			// ACTIVE message and no end to wait for.
+			cancelInput := activities.PostMessageInput{
+				Text:    telegram.FormatCancelled(tfr),
+				ReplyTo: rootMessageID,
+			}
+			cancelFuture := workflow.ExecuteActivity(actx, "PostMessage", cancelInput)
+
+			var cancelOut activities.PostMessageOutput
+			err = cancelFuture.Get(ctx, &cancelOut)
+			if err != nil {
+				return err
+			}
+
+			log.Info("TFR cancelled before it started", "notam_id", in.NotamID, "reason", removed.Reason)
+			return nil
 		}
 
-		activeText := telegram.FormatActive(in.Snapshot.TFR)
-		activeInput := activities.PostMessageInput{
-			Text:    activeText,
-			ReplyTo: rootMessageID, // thread under the annoucement
-		}
-		activeFuture := workflow.ExecuteActivity(actx, "PostMessage", activeInput)
+		if reachedStart {
+			activeInput := activities.PostMessageInput{
+				Text:    telegram.FormatActive(tfr),
+				ReplyTo: rootMessageID,
+			}
+			activeFuture := workflow.ExecuteActivity(actx, "PostMessage", activeInput)
 
-		var activeOut activities.PostMessageOutput
-		err = activeFuture.Get(ctx, &activeOut)
-		if err != nil {
-			return err
+			var activeOut activities.PostMessageOutput
+			err = activeFuture.Get(ctx, &activeOut)
+			if err != nil {
+				return err
+			}
+
+			log.Info("TFR became active", "notam_id", in.NotamID, "message_id", activeOut.MessageID, "reply_to", rootMessageID)
 		}
 
-		log.Info(
-			"TFR became active",
-			"notam_id", in.NotamID,
-			"message_id", activeOut.MessageID,
-			"replay_to", newOut.MessageID)
+		// log.Info(
+		// 	"sleeping until the TFR starts",
+		// 	"duration", untilStart)
+
+		// err = workflow.Sleep(ctx, untilStart)
+		// if err != nil {
+		// 	return err
+		// }
+
+		// activeText := telegram.FormatActive(in.Snapshot.TFR)
+		// activeInput := activities.PostMessageInput{
+		// 	Text:    activeText,
+		// 	ReplyTo: rootMessageID, // thread under the annoucement
+		// }
+		// activeFuture := workflow.ExecuteActivity(actx, "PostMessage", activeInput)
+
+		// var activeOut activities.PostMessageOutput
+		// err = activeFuture.Get(ctx, &activeOut)
+		// if err != nil {
+		// 	return err
+		// }
+
+		// log.Info(
+		// 	"TFR became active",
+		// 	"notam_id", in.NotamID,
+		// 	"message_id", activeOut.MessageID,
+		// 	"reply_to", newOut.MessageID)
+
 	}
 
 	// --- 3. Wait for the end, or for a cancellation ------------------------
 
-	// A cancellable context jsut for the timer, so it can be released
-	// aftewards rather than left armed.
+	// A cancellable context just for the timer, so it can be released
+	// afterwards rather than left armed.
 	timerCtx, cancelTimer := workflow.WithCancel(ctx)
 	defer cancelTimer()
 
@@ -116,7 +180,6 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 	// branch ran, so the callbacks have to record it.
 	var timerFired bool
 	var gotRemoved bool
-	var removed RemovedSignal
 
 	// Only arm a timer if the TFR actually has end time. A wildfire filed
 	// "until further notice" has End == nil, so it waits on the signal alone
