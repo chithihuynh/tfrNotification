@@ -53,7 +53,9 @@ to know where you are.
 - [x] [Part 3 — The worker](#part-3--the-worker)
 - [x] [Part 4 — Durable timers](#part-4--durable-timers)
 - [ ] [Part 5 — Signals](#part-5--signals)
-  - [Racing a timer against a signal](#racing-a-timer-against-a-signal)
+  - [Waiting for whichever comes first](#waiting-for-whichever-comes-first)
+  - [The shape of what changed](#the-shape-of-what-changed)
+  - [Future vs Selector](#future-vs-selector)
 
 **Make it correct** — the four bugs I actually shipped
 
@@ -2006,7 +2008,111 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 }
 ```
 
-Four things in there are worth pausing on.
+### The shape of what changed
+
+Part 4 had one thing to wait for, so one `Sleep` did the job:
+
+```
+  announce
+      │
+      ▼
+  ┌──────────────────────┐
+  │ workflow.Sleep(120h) │   one thing to wait for.
+  │                      │   CANNOT be interrupted.
+  └──────────────────────┘
+      │
+      ▼
+  post ACTIVE
+      │
+      ▼
+    done
+```
+
+Part 5 has two waits, and each watches two things at once:
+
+```
+  announce
+      │
+      ▼
+  ╔═══ WAIT 1 ═══ startSel.Select(ctx) ══════════╗
+  ║                                              ║
+  ║   ┌──────────────────┐   ┌────────────────┐  ║
+  ║   │ start timer 120h │   │   removedCh    │  ║
+  ║   │   (a Future)     │   │  (a channel)   │  ║
+  ║   └──────────────────┘   └────────────────┘  ║
+  ║        whichever happens first wins          ║
+  ╚══════════════════════════════════════════════╝
+         │                          │
+   timer won                  signal won
+   reachedStart=true          removedWhileWaiting=true
+         │                          │
+         ▼                          ▼
+   post ACTIVE                post CANCELLED
+         │                          │
+         ▼                          ▼
+  ╔═══ WAIT 2 ═══ sel.Select(ctx) ═══════════╗  done  ← early return
+  ║                                          ║
+  ║   ┌─────────────────┐  ┌──────────────┐  ║
+  ║   │ end timer 6h30m │  │  removedCh   │  ║
+  ║   │ ONLY IF HasEnd  │  │   always     │  ║
+  ║   └─────────────────┘  └──────────────┘  ║
+  ╚══════════════════════════════════════════╝
+         │                          │
+   timerFired=true            gotRemoved=true
+         │                          │
+         ▼                          ▼
+   post ENDED                 post CANCELLED
+         │                          │
+         └──────────┬───────────────┘
+                    ▼
+                  done
+```
+
+The behavioural change is the one that matters: **a removal signal can now
+interrupt a wait.** `workflow.Sleep` ignored signals entirely, so a game called
+off three days before kickoff still got announced as active, and only then
+cancelled.
+
+### Future vs Selector
+
+These are two different things and it is easy to conflate them.
+
+**A Future is one claim ticket.** It exists the instant you ask for it; the
+thing it represents happens later.
+
+```
+timer := workflow.NewTimer(ctx, 5*time.Minute)
+
+   returns instantly ──► [ticket]
+                            ⋮  5 minutes pass
+                         [RESOLVED]
+```
+
+**A Selector watches several tickets at once** and wakes you when any one of them
+resolves.
+
+```
+sel.AddFuture(startTimer, func(f){ reachedStart = true })            ← ticket 1
+sel.AddReceive(removedCh, func(c,_){ removedWhileWaiting = true })   ← ticket 2
+
+sel.Select(ctx)     ◄── BLOCKS HERE. the only blocking line.
+                        when one resolves, its callback runs,
+                        then Select returns — with NO value
+
+switch {            ◄── read the flags to learn which one it was
+case removedWhileWaiting: ...
+case reachedStart:        ...
+}
+```
+
+Two buzzers on the table. `Select` waits for either to go off, presses it, and
+hands control back. You check which buzzer is lit.
+
+That is why the flag dance exists: `Select` means "wake me when something
+happens", not "tell me what happened". It returns nothing at all, so the
+callbacks have to leave a mark.
+
+### Four details worth pausing on
 
 **Get the signal channel early.** `GetSignalChannel` does not block — it just
 hands you the channel. Signals that arrive before you look at it are buffered,

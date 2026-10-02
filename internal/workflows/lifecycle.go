@@ -102,6 +102,8 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 		startSel.Select(ctx)
 		cancelStart()
 
+		// TFR cancelled before start time reached
+		// Ex: Football game cancelled
 		if removedWhileWaiting {
 			// Cancelled before it ever started. Post and stop - there is no
 			// ACTIVE message and no end to wait for.
@@ -121,6 +123,9 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 			return nil
 		}
 
+		// TFR start time reached
+		// Ex: Football game TFR announced a 2 days before.
+		//   Now 2 days after it is active
 		if reachedStart {
 			activeInput := activities.PostMessageInput{
 				Text:    telegram.FormatActive(tfr),
