@@ -56,6 +56,7 @@ to know where you are.
   - [Waiting for whichever comes first](#waiting-for-whichever-comes-first)
   - [The shape of what changed](#the-shape-of-what-changed)
   - [Future vs Selector](#future-vs-selector)
+  - [Why the callbacks take a parameter](#why-the-callbacks-take-a-parameter)
 
 **Make it correct** — the four bugs I actually shipped
 
@@ -2111,6 +2112,78 @@ hands control back. You check which buzzer is lit.
 That is why the flag dance exists: `Select` means "wake me when something
 happens", not "tell me what happened". It returns nothing at all, so the
 callbacks have to leave a mark.
+
+### Why the callbacks take a parameter
+
+This trips people up:
+
+```go
+startSel.AddFuture(startTimer, func(f workflow.Future) {
+	if f.Get(startCtx, nil) == nil {
+		reachedStart = true
+	}
+})
+```
+
+Why is the callback handed a `Future` when `startTimer` is already in scope? And
+why call `Get` at all, if the selector has already told us it resolved?
+
+**Why `Get`:** because *resolved* does not mean *succeeded*. A timer future
+resolves in two situations:
+
+| What happened | `Get` returns |
+|---|---|
+| the deadline arrived | `nil` |
+| the timer was **cancelled** | an error |
+
+Without the `== nil` check, cancelling the timer would look exactly like the TFR
+starting — and you would post ACTIVE on every signal.
+
+**Why a parameter:** in your code it is redundant. These two are identical,
+because `f` *is* `startTimer`:
+
+```go
+startSel.AddFuture(startTimer, func(f workflow.Future) {
+	if f.Get(startCtx, nil) == nil { reachedStart = true }
+})
+
+startSel.AddFuture(startTimer, func(workflow.Future) {
+	if startTimer.Get(startCtx, nil) == nil { reachedStart = true }
+})
+```
+
+The API takes a parameter for the case where it is *not* redundant — adding many
+futures in a loop, where you want "whichever one fired" rather than a specific
+named variable:
+
+```go
+for _, task := range tasks {
+	fut := workflow.ExecuteActivity(actx, "DoThing", task)
+
+	sel.AddFuture(fut, func(f workflow.Future) {
+		// f is THIS iteration's future, handed to you. No working out
+		// which variable to capture.
+		var out Result
+		if f.Get(ctx, &out) == nil {
+			results = append(results, out)
+		}
+	})
+}
+```
+
+It also lets you define one named callback and reuse it across several
+`AddFuture` calls.
+
+`AddReceive` works the same way, handing you the channel:
+
+```go
+startSel.AddReceive(removedCh, func(c workflow.ReceiveChannel, _ bool) {
+	c.Receive(ctx, &removed)     // c == removedCh
+})
+```
+
+The `_ bool` is "was the channel closed". Ignored here, because signal channels
+never close.
 
 ### Four details worth pausing on
 
