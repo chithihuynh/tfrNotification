@@ -2205,15 +2205,57 @@ you would post "TFR ended" on every signal.
 time, arms no timer, and waits on the signal alone — possibly for weeks. That is
 the case Temporal exists for.
 
-### Exercise
+### Check your work
 
-Wire up: wait for the expiry timer *or* a removal signal. On the timer, post
-"TFR ended". On the signal, post "TFR cancelled".
+The code above is the whole of Part 5, so rather than an exercise, here is what
+your workflow should now do. Four paths, and a test for each.
 
-Then handle the wildfire case: **no end time at all**. `faa.TFR.HasEnd()`
-returns false for a NOTAM with no `dateExpire` — it runs "until further notice".
-Such a workflow must arm no timer at all and wait only on the signal, staying
-open for weeks.
+| Scenario | Expected messages |
+|---|---|
+| TFR runs its full course | New → ACTIVE → ENDED |
+| removed **before** its start | New → CANCELLED, and **never** ACTIVE |
+| removed **after** it started | New → ACTIVE → CANCELLED |
+| no end time at all (`End == nil`) | New, then silence until removed → CANCELLED |
+
+The two that are easy to get wrong:
+
+**Removed before the start must not post ACTIVE.** This is why the start wait is
+a selector rather than a `workflow.Sleep`. `Sleep` cannot be interrupted, so a
+signal arriving during it is ignored until the sleep finishes — by which time you
+have already announced a cancelled TFR as active. If your test for this passes
+but the log shows `TFR became active` before `TFR cancelled`, that is the bug.
+
+**No end time must arm no timer.** `tfr.End` is a `*time.Time`, so `*tfr.End`
+panics when it is nil. Guard with `tfr.HasEnd()` and let the signal be the only
+way out. Your wildfire fixture takes this path, and it is the case Temporal
+exists for — the workflow can sit there for weeks.
+
+Write the tests with `testsuite` and a simulated clock. The two mechanics you
+need:
+
+```go
+// Move the clock to five days before the TFR starts.
+env.SetStartTime(tfr.Start.Add(-5 * 24 * time.Hour))
+
+// Fire a signal at a chosen point in simulated time.
+env.RegisterDelayedCallback(func() {
+	env.SignalWorkflow(SignalRemoved, RemovedSignal{Reason: "gone from the list"})
+}, 2*24*time.Hour)
+```
+
+`RegisterDelayedCallback` also works for mid-flight assertions — put one a minute
+before the start time and check only the announcement exists, which is what
+proves the workflow genuinely waited rather than racing through.
+
+> **One trap when testing the no-end-time case.** You cannot simply assert "it is
+> still running". The test environment skips time aggressively, burns through its
+> default workflow budget, and fails with
+> `deadline exceeded (type: ScheduleToClose)`. There is no end state to assert
+> against.
+>
+> Prove **liveness** instead: skip three weeks, send the removal signal, and
+> check it responds. A workflow that had wrongly completed could not. Add an
+> assertion partway through to confirm it stayed quiet in between.
 
 ---
 
