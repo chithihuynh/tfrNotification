@@ -2478,12 +2478,31 @@ the case Temporal exists for.
 The code above is the whole of Part 5, so rather than an exercise, here is what
 your workflow should now do. Four paths, and a test for each.
 
-| Scenario | Expected messages |
-|---|---|
-| TFR runs its full course | New → ACTIVE → ENDED |
-| removed **before** its start | New → CANCELLED, and **never** ACTIVE |
-| removed **after** it started | New → ACTIVE → CANCELLED |
-| no end time at all (`End == nil`) | New, then silence until removed → CANCELLED |
+| Scenario | Expected messages | Suggested test name |
+|---|---|---|
+| TFR runs its full course | New → ACTIVE → ENDED | ✅ `TestLifecycleFullHappyPath` |
+| removed **before** its start | New → CANCELLED, and **never** ACTIVE | ✅ `TestLifecycleRemovedBeforeStart` |
+| removed **after** it started | New → ACTIVE → CANCELLED | ⬜ `TestLifecycleRemovedAfterStart` |
+| no end time at all (`End == nil`) | New, then silence until removed → CANCELLED | ✅ `TestLifecyclePermanentTFRWaitsForRemoval` |
+
+Each row exercises a different branch of the two waits, and it is worth being
+deliberate about which:
+
+| Test | WAIT 1 | WAIT 2 |
+|---|---|---|
+| `FullHappyPath` | timer wins | **timer** wins |
+| `RemovedBeforeStart` | **signal** wins → returns early | never reached |
+| `RemovedAfterStart` | timer wins | **signal** wins, with a timer armed |
+| `PermanentTFRWaitsForRemoval` | skipped (already in effect) | **signal** wins, no timer armed |
+
+`RemovedAfterStart` is the one people skip, and it is the only case where
+`cancelTimer()` has real work to do. Everywhere else the timer either already
+fired or was never armed. Here it is live, counting down to a genuine expiry, and
+the signal beats it — so the timer must be abandoned rather than firing later and
+posting "✅ TFR ended" after you have already said "❌ cancelled".
+
+It is also the realistic case: a wildfire with a published end date that the FAA
+withdraws early because the fire was contained.
 
 The two that are easy to get wrong:
 
