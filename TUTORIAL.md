@@ -58,6 +58,9 @@ to know where you are.
   - [Future vs Selector](#future-vs-selector)
   - [Why the callbacks take a parameter](#why-the-callbacks-take-a-parameter)
   - [Where this sits in the whole flow](#where-this-sits-in-the-whole-flow)
+  - [WAIT 1 and WAIT 2 in the code](#wait-1-and-wait-2-in-the-code)
+  - [A timer is not a signal](#a-timer-is-not-a-signal)
+  - [The difference between the two waits](#the-difference-between-the-two-waits)
   - [Where the removal signal comes from](#where-the-removal-signal-comes-from)
 
 **Make it correct** — the four bugs I actually shipped
@@ -2267,6 +2270,135 @@ built by the end of Part 5, `⬜` is still to come.
 ║  └──────────────────────────────────────────────────────────────┘   ║
 ╚═════════════════════════════════════════════════════════════════════╝
 ```
+
+### WAIT 1 and WAIT 2 in the code
+
+The two boxes in that diagram are the two selectors in `lifecycle.go`. They are
+the only places the workflow blocks for a long time.
+
+**WAIT 1** — inside `if announcedBeforeStart`. Waits for the start time, unless
+the TFR is withdrawn first:
+
+```go
+		startCtx, cancelStart := workflow.WithCancel(ctx)
+		startTimer := workflow.NewTimer(startCtx, untilStart)
+
+		var reachedStart bool
+		var removedWhileWaiting bool
+
+		startSel := workflow.NewSelector(ctx)
+
+		startSel.AddFuture(startTimer, func(f workflow.Future) {
+			if f.Get(startCtx, nil) == nil {
+				reachedStart = true
+			}
+		})
+		startSel.AddReceive(removedCh, func(c workflow.ReceiveChannel, _ bool) {
+			c.Receive(ctx, &removed)
+			removedWhileWaiting = true
+		})
+
+		startSel.Select(ctx)        // ◄══ WAIT 1 blocks here
+		cancelStart()
+```
+
+Two ways out: `reachedStart` → post ACTIVE and carry on to WAIT 2.
+`removedWhileWaiting` → post CANCELLED and `return nil` immediately, because
+there is no ACTIVE message and no end to wait for.
+
+**WAIT 2** — after the `if`, reached by every TFR. Waits for the expiry time,
+unless the TFR is withdrawn first:
+
+```go
+	timerCtx, cancelTimer := workflow.WithCancel(ctx)
+	defer cancelTimer()
+
+	sel := workflow.NewSelector(ctx)
+
+	var timerFired bool
+	var gotRemoved bool
+
+	if tfr.HasEnd() {
+		untilEnd := tfr.End.Sub(workflow.Now(ctx))
+		timer := workflow.NewTimer(timerCtx, untilEnd)
+
+		sel.AddFuture(timer, func(f workflow.Future) {
+			if f.Get(timerCtx, nil) == nil {
+				timerFired = true
+			}
+		})
+	}
+	// NO else-branch timer: a TFR with no end time arms nothing here.
+
+	sel.AddReceive(removedCh, func(c workflow.ReceiveChannel, _ bool) {
+		c.Receive(ctx, &removed)
+		gotRemoved = true
+	})
+
+	sel.Select(ctx)             // ◄══ WAIT 2 blocks here
+	cancelTimer()
+```
+
+Two ways out: `timerFired` → post ENDED. `gotRemoved` → post CANCELLED. Either
+way the workflow then completes.
+
+### A timer is not a signal
+
+Easy to lump together, because both end a wait. They are different kinds of
+thing:
+
+```go
+startSel.AddFuture(startTimer, ...)   // a TIMER  — time-based, YOU armed it
+startSel.AddReceive(removedCh, ...)   // a SIGNAL — event-based, from OUTSIDE
+```
+
+| | Timer | Signal |
+|---|---|---|
+| Created by | your workflow, with `NewTimer` | someone else, from outside |
+| Fires because | a known moment arrived | something happened in the world |
+| Predictable? | yes — you computed the duration | no — may never arrive at all |
+| In this project | `tfr.Start`, `*tfr.End` | the FAA withdrew the NOTAM |
+| Watched with | `AddFuture` | `AddReceive` |
+
+In Temporal, **"signal" means specifically the external message sent to a
+running workflow.** A timer is not a signal; it is something you scheduled
+yourself. The word covering both is a **branch** of the selector.
+
+So WAIT 1 has two branches, not two signals:
+
+| Branch | What it means in the real world | Sets | Then |
+|---|---|---|---|
+| timer fires | the start time arrived | `reachedStart` | post ACTIVE, continue to WAIT 2 |
+| signal arrives | withdrawn before it ever started | `removedWhileWaiting` | post CANCELLED, `return nil` |
+
+And **exactly one wins.** `Select` runs one callback and returns; the other
+branch does not run. `reachedStart` and `removedWhileWaiting` can never both be
+true.
+
+> If both happened to be ready at the same instant, Temporal picks
+> **deterministically**, by the order you registered the branches. Go's built-in
+> `select` picks *randomly* among ready cases — fine normally, fatal here, since
+> two replays could take different paths and the workflow would fail with a
+> non-determinism error. That is one of the reasons `workflow.Selector` exists
+> instead of letting you use `select`.
+
+### The difference between the two waits
+
+| | WAIT 1 | WAIT 2 |
+|---|---|---|
+| Entered by | only a TFR that has not started | every TFR |
+| Timer | always armed, until `tfr.Start` | **only if** `tfr.HasEnd()` |
+| Timer wins → | post ACTIVE, continue to WAIT 2 | post ENDED, finish |
+| Signal wins → | post CANCELLED, `return nil` | post CANCELLED, finish |
+| Can block forever? | no — the start time always arrives | **yes**, when `End == nil` |
+
+That last row is the one that matters. WAIT 2 with no timer has exactly one way
+out: the signal. A wildfire sits there for as long as the fire burns, which is
+the case Temporal exists for — and the reason a test for it has to send a signal
+or it will never finish.
+
+And the shape being near-identical in both places is what Part 6 collapses into
+a single `wait()` helper.
 
 ### Where the removal signal comes from
 
