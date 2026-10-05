@@ -57,6 +57,8 @@ to know where you are.
   - [The shape of what changed](#the-shape-of-what-changed)
   - [Future vs Selector](#future-vs-selector)
   - [Why the callbacks take a parameter](#why-the-callbacks-take-a-parameter)
+  - [Where this sits in the whole flow](#where-this-sits-in-the-whole-flow)
+  - [Where the removal signal comes from](#where-the-removal-signal-comes-from)
 
 **Make it correct** — the four bugs I actually shipped
 
@@ -2187,10 +2189,122 @@ never close.
 
 ### Four details worth pausing on
 
-**Get the signal channel early.** `GetSignalChannel` does not block — it just
-hands you the channel. Signals that arrive before you look at it are buffered,
-so creating it at the top means nothing is lost while the first post is in
-flight.
+**`GetSignalChannel` is three things away from receiving a signal**, and keeping
+them apart clears up most confusion:
+
+```go
+removedCh := workflow.GetSignalChannel(ctx, SignalRemoved)
+```
+"Give me the handle to my `tfr-removed` mailbox." Does not block, does not look
+inside, does not take anything out.
+
+```go
+sel.AddReceive(removedCh, ...);  sel.Select(ctx)
+```
+"Wake me when something is in that mailbox."
+
+```go
+c.Receive(ctx, &removed)
+```
+"Take the next item out and decode it."
+
+Signals are **buffered by signal name**, so one that arrives while the workflow
+is busy posting a message simply waits until the next `Select` looks. The SDK
+buffers them whether or not you have called `GetSignalChannel` yet — so getting
+the channel at the top is for readability, not to avoid losing anything.
+
+### Where this sits in the whole flow
+
+The whole journey of one TFR, from the fire starting to the last message. `✅` is
+built by the end of Part 5, `⬜` is still to come.
+
+```
+╔═ THE REAL WORLD ════════════════════════════════════════════════════╗
+║  A wildfire starts 15 NM west of Fort Collins.                      ║
+║  The FAA files NOTAM 6/5678: 5 NM radius, surface to 12,000 ft,      ║
+║  effective immediately, NO end time.                                 ║
+╚══════════════════════════════╤══════════════════════════════════════╝
+                               │
+                               ▼
+        GET https://tfr.faa.gov/tfrapi/exportTfrList
+        now contains {"notam_id":"6/5678","state":"CO", ...}
+                               │
+╔═ YOUR SERVICE ═══════════════╪══════════════════════════════════════╗
+║                              ▼                                      ║
+║  ⬜ Temporal Schedule fires, every 5 minutes            Part 10     ║
+║                              │                                      ║
+║  ⬜ PollerWorkflow                                      Part 8      ║
+║                              │                                      ║
+║  ✅ FetchAndFilterTFRs                                  Part 1      ║
+║       fetch the list → narrow to CO and neighbours →                ║
+║       fetch detail XML → geometry test                              ║
+║       "6/5678 overlaps the Front Range"                             ║
+║                              │                                      ║
+║  ⬜ SignalWithStartWorkflow, id = "tfr-6_5678"          Part 8      ║
+║       (right now YOU do this with temporal workflow start)          ║
+║                              │                                      ║
+║  ┌───────────────────────────▼──────────────────────────────────┐   ║
+║  │  TFRLifecycleWorkflow      id = tfr-6_5678                   │   ║
+║  │  one per TFR, lives as long as the TFR does                  │   ║
+║  │                                                              │   ║
+║  │  ✅ post "🔥 New TFR"              ──► Telegram    Part 2    │   ║
+║  │       │                                                      │   ║
+║  │  ✅ WAIT 1  start timer  ⟋  removal signal         Part 5    │   ║
+║  │       │         (skipped if already in effect)               │   ║
+║  │       │                                                      │   ║
+║  │  ✅ post "🟢 now ACTIVE"            ──► Telegram   Part 4    │   ║
+║  │       │                                                      │   ║
+║  │  ✅ WAIT 2  end timer  ⟋  removal signal    ◄══ YOU ARE HERE │   ║
+║  │       │     (no end time → no timer, signal only)            │   ║
+║  │       │                                                      │   ║
+║  │  ✅ post "✅ ended"  or  "❌ cancelled"  ──► Telegram        │   ║
+║  │       │                                                      │   ║
+║  │  ⬜ "✏️ updated" on a modification               Part 6      │   ║
+║  │  ⬜ never post the same step twice               Part 7      │   ║
+║  │  ⬜ restart when history grows too large         Part 11     │   ║
+║  │       │                                                      │   ║
+║  │     done                                                     │   ║
+║  └──────────────────────────────────────────────────────────────┘   ║
+╚═════════════════════════════════════════════════════════════════════╝
+```
+
+### Where the removal signal comes from
+
+Both waits above can be ended by a signal, and this is where it originates:
+
+```
+  the fire is out. the FAA withdraws the NOTAM.
+      │
+      ▼
+  tfr.faa.gov list no longer contains 6/5678
+      │
+      ▼
+  ⬜ a later poll notices the gap                          Part 8
+      │   "tfr-6_5678 is running, but its NOTAM is gone"
+      ▼
+  signal "tfr-removed" ──► Temporal server
+      │
+      │  writes WorkflowExecutionSignaled into that workflow's history
+      │  and puts the payload in its mailbox
+      ▼
+  ┌────────────────────────────────────────┐
+  │  workflow tfr-6_5678                   │
+  │  mailbox "tfr-removed": [ {reason} ]   │ ◄── INCOMING instruction
+  │  whichever WAIT is live picks it up    │
+  └────────────────────────────────────────┘
+      │  ExecuteActivity("PostMessage", {text: "❌ TFR cancelled"})
+      ▼
+  Telegram channel                            ──► OUTGOING notification
+```
+
+A signal is a fact about the world **arriving**. A Telegram message is a
+notification **leaving**. The workflow sits between them, and its entire job is
+turning the first into the second.
+
+Note what the FAA never does: tell you a TFR was cancelled. It simply stops
+listing it. "Absent from the list" is the only cancellation signal that exists,
+which is why Part 8 has to compare each poll against the set of running
+workflows rather than waiting to be told.
 
 **The callbacks set flags rather than doing the work.** You *can* post from
 inside a callback, but keeping them tiny and switching afterwards is far easier
