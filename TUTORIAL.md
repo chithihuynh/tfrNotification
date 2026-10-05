@@ -66,6 +66,9 @@ to know where you are.
 **Make it correct** — the four bugs I actually shipped
 
 - [ ] [Part 6 — The bug that ate my "ended" message](#part-6--the-bug-that-ate-my-ended-message)
+  - [Why Part 5 is not enough](#why-part-5-is-not-enough)
+  - [Why a new signal alone will not fix it](#why-a-new-signal-alone-will-not-fix-it)
+  - [The bug](#the-bug)
 - [ ] [Part 7 — Idempotency](#part-7--idempotency)
 - [ ] [Part 8 — The poller, and dedupe without a race](#part-8--the-poller-and-dedupe-without-a-race)
   - [Detecting removals](#detecting-removals)
@@ -2366,14 +2369,33 @@ yourself. The word covering both is a **branch** of the selector.
 
 So WAIT 1 has two branches, not two signals:
 
-| Branch | What it means in the real world | Sets | Then |
+| WAIT 1 branch | What it means in the real world | Sets | Then |
 |---|---|---|---|
 | timer fires | the start time arrived | `reachedStart` | post ACTIVE, continue to WAIT 2 |
 | signal arrives | withdrawn before it ever started | `removedWhileWaiting` | post CANCELLED, `return nil` |
 
-And **exactly one wins.** `Select` runs one callback and returns; the other
-branch does not run. `reachedStart` and `removedWhileWaiting` can never both be
-true.
+WAIT 2 has the same two kinds of branch, with different meanings:
+
+| WAIT 2 branch | What it means in the real world | Sets | Then |
+|---|---|---|---|
+| timer fires | the expiry time arrived | `timerFired` | post ENDED, finish |
+| signal arrives | withdrawn, early or late | `gotRemoved` | post CANCELLED, finish |
+
+…except that **WAIT 2's timer branch is conditional**:
+
+```go
+	if tfr.HasEnd() {
+		// ... sel.AddFuture(timer, ...)
+	}
+```
+
+A TFR with no end time adds no timer at all, so WAIT 2 is left with **one
+branch**. The signal becomes the only way out, and the workflow waits for as
+long as the fire burns.
+
+In every case **exactly one branch wins.** `Select` runs one callback and
+returns; the other does not run. `reachedStart` and `removedWhileWaiting` can
+never both be true, and neither can `timerFired` and `gotRemoved`.
 
 > If both happened to be ready at the same instant, Temporal picks
 > **deterministically**, by the order you registered the branches. Go's built-in
@@ -2507,7 +2529,80 @@ proves the workflow genuinely waited rather than racing through.
 
 ## Part 6 — The bug that ate my "ended" message
 
-Now add a third branch: a `tfr-sync` signal that carries an updated TFR.
+### Why Part 5 is not enough
+
+A TFR can be **amended**. The FAA reissues the NOTAM with a bigger radius, a
+later end time, or an end time where there was none.
+
+Trace that through your Part 5 code. A wildfire starts with `End == nil`, so
+WAIT 2 arms no timer and blocks in `sel.Select(ctx)` with one branch: the removal
+signal. Then the FAA adds an end time — "fire contained, expires Oct 10".
+
+**Nothing happens.** There is no sync signal, so the amendment never reaches the
+workflow. It is still inside that same `Select`, still watching only `removedCh`,
+still holding a `tfr` whose `End` is nil. Eventually the TFR expires, drops off
+the list, the poller signals removed, and you post:
+
+```
+❌ TFR cancelled — Removed from the FAA list before its scheduled end.
+```
+
+Wrong. It ended normally. Subscribers are told something untrue.
+
+The reverse case is worse. A TFR *with* an end time, later amended to "until
+further notice": the timer is already armed at the old expiry. It fires, you post
+"✅ TFR ended", and the workflow completes — while the restriction is still in
+force. That is a safety-relevant wrong answer.
+
+### Why a new signal alone will not fix it
+
+Say you add a `tfr-sync` signal carrying the amended TFR. It arrives, and now you
+know the new end time. But:
+
+**A selector cannot change its mind.** Once built, its branches are fixed. You
+cannot add a timer to a `Select` you are already blocked inside.
+
+The only way to react is to **leave the wait and build a new one**, which means
+the wait has to live in a loop:
+
+```go
+	for {
+		// Recomputed from the CURRENT snapshot on every pass.
+		var deadline time.Time
+		if tfr.HasEnd() {
+			deadline = *tfr.End
+		}
+
+		result, err := s.wait(deadline)    // a FRESH selector each time round
+		if err != nil {
+			return err
+		}
+
+		switch result {
+		case waitDone:
+			return nil
+		case waitContinue:
+			continue        // ← an amendment arrived; loop and re-arm
+		}
+
+		// waitTimer: the deadline genuinely arrived
+		post(StepEnded)
+		return nil
+	}
+```
+
+The loop is the whole point. `waitContinue` means "I handled something, but we
+are not finished — go round again with what I just learned." On an amendment you
+update `tfr`, loop, and the next pass arms a timer that did not exist before.
+
+So Part 6 is not mainly about removing the duplication between your two waits.
+**It is about making a wait re-armable.** And the three-valued `waitResult` below
+is what lets the caller tell "go round again" apart from "the deadline arrived" —
+precisely the distinction the obvious version gets wrong.
+
+### The bug
+
+Add a third branch, then: a `tfr-sync` signal carrying an updated TFR.
 
 Here is the shape I wrote first, written out in full so the bug is visible:
 
