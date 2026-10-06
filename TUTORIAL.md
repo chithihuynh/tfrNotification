@@ -34,8 +34,8 @@ to know where you are.
 - [ ] [Structs and struct tags](#structs-and-struct-tags)
 - [ ] [Methods and pointer receivers](#methods-and-pointer-receivers)
 - [ ] [Pointers, `nil`, and zero values](#pointers-nil-and-zero-values)
-- [ ] [Multiple returns, and errors](#multiple-returns-and-errors)
-- [ ] [Interfaces](#interfaces)
+- [x] [Multiple returns, and errors](#multiple-returns-and-errors)
+- [x] [Interfaces](#interfaces)
 - [x] [`context.Context`](#contextcontext)
 - [ ] [`defer`](#defer)
 - [ ] [Slices and maps](#slices-and-maps)
@@ -697,6 +697,74 @@ type Activities struct {
 That single line is why `DRY_RUN=true` works. Nothing in the activity knows or
 cares which one it got. Same trick makes the tests possible — they pass a
 recorder.
+
+#### Where is the connection written down?
+
+Nowhere. That is genuinely disorienting if you have come from a language with an
+`implements` keyword, so it is worth lining the three up:
+
+```go
+// the interface — internal/telegram/client.go:45
+Send(ctx context.Context, req SendRequest) (messageID int64, err error)
+PinDisclaimerIfAbsent(ctx context.Context) (messageID int64, pinned bool, err error)
+
+// *Client — client.go:140, 198
+func (c *Client) Send(ctx context.Context, req SendRequest) (int64, error)
+func (c *Client) PinDisclaimerIfAbsent(ctx context.Context) (int64, bool, error)
+
+// *DryRunClient — client.go:384, 399
+func (d *DryRunClient) Send(_ context.Context, req SendRequest) (int64, error)
+func (d *DryRunClient) PinDisclaimerIfAbsent(ctx context.Context) (int64, bool, error)
+```
+
+Same method names, same parameter types, same return types. That is the entire
+requirement.
+
+Two things look like differences and are not:
+
+- **Names do not count.** The interface writes `(messageID int64, err error)`;
+  the implementations write `(int64, error)`. Identical to the compiler — names
+  in an interface are documentation for whoever reads it.
+- **`_ context.Context` is fine.** `DryRunClient.Send` discards the ctx rather
+  than naming it. Parameter names are each function's own business.
+
+#### Where the check happens
+
+Not at the type definitions — there is nothing there to check. It happens
+wherever you **assign**:
+
+```go
+// cmd/worker/main.go
+var poster telegram.Poster
+if cfg.DryRun {
+	poster = telegram.NewDryRunClient(log)   // ← compiler verifies HERE
+} else {
+	poster = telegram.NewClient(...)         // ← and here
+}
+```
+
+Delete a method from `DryRunClient` and *that line in `main.go`* fails, not the
+type declaration. The error reads roughly `cannot use ... as telegram.Poster
+value: missing method Send`.
+
+#### Making the intent visible
+
+Go has an idiom for stating it, already in this repo at
+`internal/telegram/client_test.go`:
+
+```go
+var _ Poster = (*Client)(nil)
+var _ Poster = (*DryRunClient)(nil)
+```
+
+Read as: "assign a nil `*Client` to a throwaway variable of type `Poster`." It
+does nothing at run time, but if `*Client` ever stops satisfying `Poster`, **that
+line** fails to compile — right next to the type, instead of somewhere distant
+in `main.go`.
+
+Worth adding near the type definitions in non-test code when an interface
+matters. It is the closest Go gets to `implements`, and the only place the
+relationship is written down at all.
 
 Keep interfaces small and define them **where they're used**, not next to the
 implementation. `Poster` lives in `telegram` here only because both
