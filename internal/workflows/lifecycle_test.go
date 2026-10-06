@@ -286,6 +286,112 @@ func TestLifecycleActivityFailure(t *testing.T) {
 	t.Logf("workflow failed as expected: %v", err)
 }
 
+// --- cancelled after start of TFR ------------------------------------------
+
+// A TFR with a start time, gets actived but gets cancelled BEFORE the end
+// time. Should produce three messages:
+// the announcement, then ACTIVE at its start, then CANCELLED
+//
+// Ex: Game ended earlier than expected for some reason
+// The fixture/TFR runs 2026-10-03 17:00Z to 23:30Z but cancells at 19:30Z.
+// The clock starts five days earlier, so five days and two and half hours
+// pass in microseconds.
+func TestLifecycleRemovedAfterStart(t *testing.T) {
+	// Initalized environment
+	var s testsuite.WorkflowTestSuite
+	env := s.NewTestWorkflowEnvironment()
+
+	rec := newRecorder()
+	rec.register(env)
+
+	// Football fixture, initalized 5 days before the start (same as happy path)
+	tfr := loadTFR(t, "detail_6_1234_football.xml", faa.ListEntry{
+		NotamID: "6/1234", Type: "SECURITY", Facility: "ZDV", State: "CO",
+		Description: "Folsom Field Stadium, Boulder, CO, Saturday, October 3, 2026 UTC",
+	})
+
+	startClock := tfr.Start.Add(-5 * 24 * time.Hour)
+	env.SetStartTime(startClock)
+
+	t.Logf("startClock 	= %s", startClock)
+	t.Logf("tfr.Start  	= %s", tfr.Start)
+	t.Logf("gap					= %s", tfr.Start.Sub(startClock))
+	t.Logf("tfr.Start.Sub(startClock)-time.Minute = %s", tfr.Start.Sub(startClock)-time.Minute)
+
+	// A minute BEFORE the start time: only the announcement should exist. This
+	// is the assertion that proves the workflow really waited.
+	env.RegisterDelayedCallback(func() {
+		if rec.count() != 1 { //  One minute before the start time
+			t.Errorf("a minute before the start: %d messages, want 1", rec.count())
+		}
+	}, tfr.Start.Sub(startClock)-time.Minute) // The `-time.Minute` just removes one min from the start time
+
+	// Let the start timer fire normally so ACTIVE gets posted
+
+	// A minute AFTER the start time: ACTIVE has gone out, ENDED has not and CANCELLED has not.
+	// So ACTIVE is out but nothing has closed it yet
+	env.RegisterDelayedCallback(func() {
+		if rec.countContaining("TFR now ACTIVE") != 1 {
+			t.Errorf("a minute after the start: ACTIVE count = %d, want 1",
+				rec.countContaining("TFR now ACTIVE"))
+		}
+		if rec.countContaining("TFR ended") != 0 {
+			t.Errorf("a minute after the start: it is far too early for ENDED")
+		}
+		if rec.countContaining("TFR cancelled") != 0 {
+			t.Errorf("a minute after the start: assume game is still going and hasn't been cancelled mid game")
+		}
+	}, tfr.Start.Sub(startClock)+time.Minute) // one minute after start of TFR
+
+	// Signal removal at some part AFTER the start but BEFORE the end of the
+	// 6h30m expiry time. Let's say 2 and half hours later
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalRemoved, RemovedSignal{
+			Reason: "TFR was cancelled (no longer present in FAA TFR list)",
+		})
+	}, tfr.Start.Sub(startClock)+2*time.Hour+30*time.Minute) // 2.5 hours after start of TFR
+
+	// Set up workflow and look for errors
+	env.ExecuteWorkflow(TFRLifecycleWorkflow, lifecycleInput(tfr))
+
+	if !env.IsWorkflowCompleted() {
+		t.Fatalf("workflow did not complete")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow returned an error: %v", err)
+	}
+
+	// Assert three message: NEW -> ACTIVE -> **CANCELLED**
+	if rec.countContaining("TFR now ACTIVE") != 1 {
+		t.Error("This cancelled TFR after the start time should have been announced as active")
+	}
+	if rec.countContaining("TFR cancelled") != 1 {
+		t.Errorf("want exactly one cancelled message, got %d",
+			rec.countContaining("TFR cancelled"))
+	}
+
+	// Assert no "TFR ended", since the timer lost the race
+	if rec.countContaining("TFR ended") != 0 {
+		t.Errorf("a cancellation is not an ending")
+	}
+
+	// Threading: the root is not a reply, both follow-ups reply to it.
+	if rec.posted[0].ReplyTo != 0 {
+		t.Errorf("the announcement is the thread root, ReplyTo should be 0, got %d",
+			rec.posted[0].ReplyTo)
+	}
+	for i, p := range rec.posted[1:] {
+		if p.ReplyTo != 1001 {
+			t.Errorf("follow up %d replied to %d, want the root id 1001", i+1, p.ReplyTo)
+		}
+	}
+
+	// Extra outputs to look during debuggin
+	for i, p := range rec.posted {
+		t.Logf("message %d (reply_to %d: \n %s)", i+1, p.ReplyTo, p.Text)
+	}
+}
+
 // --- helpers ---------------------------------------------------------------
 
 // lifecycleInput builds the workflow input for a parsed fixture.
