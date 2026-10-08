@@ -186,9 +186,10 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 		gotRemoved = true
 	})
 
-	// Blocks until exactly one branch fires. Its callback runs, then Select
-	// returns. The other branch does not run. This wait can be weeks.
-	sel.Select(ctx) //[???] What values can this be? Like what are the channels that can be selected here? End time or cancellled?
+	// Blocks until one branch fires. Which branches exist depends on the if
+	// above: a TFR with an end time has two (timer, signal), one with no end
+	// time has only the signal — and so can wait here indefinitely.
+	sel.Select(ctx)
 
 	// Release the timer so it does not stay armed in history.
 	cancelTimer()
