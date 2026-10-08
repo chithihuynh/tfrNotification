@@ -52,7 +52,7 @@ to know where you are.
   - [The determinism rule, concretely](#the-determinism-rule-concretely)
 - [x] [Part 3 — The worker](#part-3--the-worker)
 - [x] [Part 4 — Durable timers](#part-4--durable-timers)
-- [ ] [Part 5 — Signals](#part-5--signals)
+- [x] [Part 5 — Signals](#part-5--signals)
   - [Waiting for whichever comes first](#waiting-for-whichever-comes-first)
   - [The shape of what changed](#the-shape-of-what-changed)
   - [Future vs Selector](#future-vs-selector)
