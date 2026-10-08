@@ -2761,6 +2761,15 @@ const (
 )
 ```
 
+The constants are named after **what the caller does**, not which branch fired.
+`waitSyncArrived` would be the worse name, because it pushes the decision back
+onto the caller — it would have to know that a sync means "keep going". Naming
+them after the outcome means the caller just obeys. It also means Part 9's
+"no longer in the region" needs no new constant; it is simply another route to
+`waitDone`.
+
+> `waitTimer` being `0` is a hazard worth revisiting — see `TODO.md`.
+
 The corrected function:
 
 ```go
