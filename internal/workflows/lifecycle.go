@@ -43,7 +43,7 @@ type lifecycleState struct {
 	notamID string
 
 	// snapshot is the CURRENT view of the TFR. Replaced whenever a sync signal
-	// brings an amendent - which is exactly why in.Snapshot is not enough.
+	// brings an amendment - which is exactly why in.Snapshot is not enough.
 	snapshot activities.TFRSnapshot
 
 	// rootMsgId is the announcement's Telegram message id. Every follow-up
@@ -189,10 +189,10 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 
 	}
 
-	// --- 3. Wait for the end, an amendent, or a cancellation -------------
+	// --- 3. Wait for the end, an amendment, or a cancellation -------------
 	for {
 		// Recompute from the CURRENT snapshot on every pass. This one line is
-		// what makes an amendent take effect: a zero deadline means "arm no
+		// what makes an amendment take effect: a zero deadline means "arm no
 		// timer", a real one means "arm a timer from this moment".
 		var deadline time.Time
 		tfr := s.snapshot.TFR // re-read every pass, shadowing the outer one #TODO: I really still dont understand how this s is updated here. It looks like we are just looking at the same declared s.
@@ -210,7 +210,7 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 			// wait() already posted the closing message.
 			return nil
 		case waitContinue:
-			// An amendent was handled. Go round agtain and re-arm from it.
+			// An amendment was handled. Go round again and re-arm from it.
 			continue
 		}
 
