@@ -69,6 +69,7 @@ to know where you are.
   - [Why Part 5 is not enough](#why-part-5-is-not-enough)
   - [Why a new signal alone will not fix it](#why-a-new-signal-alone-will-not-fix-it)
   - [The bug](#the-bug)
+  - [How the loop sees an amendment](#how-the-loop-sees-an-amendment)
 - [ ] [Part 7 — Idempotency](#part-7--idempotency)
 - [ ] [Part 8 — The poller, and dedupe without a race](#part-8--the-poller-and-dedupe-without-a-race)
   - [Detecting removals](#detecting-removals)
@@ -2770,32 +2771,215 @@ them after the outcome means the caller just obeys. It also means Part 9's
 
 > `waitTimer` being `0` is a hazard worth revisiting — see `TODO.md`.
 
-The corrected function:
+The corrected function, in full:
 
 ```go
+// wait blocks until one of three things happens: the deadline arrives, the TFR
+// is removed from the FAA list, or an amendment comes in.
+//
+// A zero deadline arms no timer at all, so the wait becomes signal-only and can
+// last indefinitely. That is the permanent-TFR case.
+//
+// It handles the removal and amendment cases itself, because it is the thing
+// holding the payload. The caller handles the timer case.
 func (s *lifecycleState) wait(deadline time.Time) (waitResult, error) {
-	// ... build a selector over the timer, removedCh and syncCh ...
-	sel.Select(ctx)
+	// A cancellable context just for the timer, so it can be released rather
+	// than left armed. Fresh on every call.
+	timerCtx, cancelTimer := workflow.WithCancel(s.ctx)
+	defer cancelTimer()
+
+	sel := workflow.NewSelector(s.ctx)
+
+	// Fresh on every call. This is what stops one pass leaking into the next.
+	var timerFired bool
+	var gotRemoved bool
+	var gotSync bool
+	var removed RemovalInfo
+	var incoming activities.TFRSnapshot
+
+	// --- branch 1: the deadline, if there is one -------------------------
+	if !deadline.IsZero() {
+		untilDeadline := deadline.Sub(workflow.Now(s.ctx))
+
+		s.log.Info("waiting for the TFR to end",
+			"notam_id", s.notamID, "duration", untilDeadline)
+
+		timer := workflow.NewTimer(timerCtx, untilDeadline)
+
+		sel.AddFuture(timer, func(f workflow.Future) {
+			// A cancelled timer resolves too, with an error. Only nil means
+			// the deadline genuinely arrived.
+			if f.Get(timerCtx, nil) == nil {
+				timerFired = true
+			}
+		})
+	} else {
+		s.log.Info("TFR has no end time; waiting for a signal only",
+			"notam_id", s.notamID)
+	}
+
+	// --- branch 2: removed from the FAA list ------------------------------
+	sel.AddReceive(s.removedCh, func(c workflow.ReceiveChannel, _ bool) {
+		c.Receive(s.ctx, &removed)
+		gotRemoved = true
+	})
+
+	// --- branch 3: an amendment, or just the poller saying hello ----------
+	sel.AddReceive(s.syncCh, func(c workflow.ReceiveChannel, _ bool) {
+		c.Receive(s.ctx, &incoming)
+		gotSync = true
+	})
+
+	// Blocks until exactly one branch fires. Could be weeks.
+	sel.Select(s.ctx)
+	cancelTimer()
 
 	switch {
 	case gotRemoved:
-		// post "TFR cancelled"
+		cancelInput := activities.PostMessageInput{
+			Text:    telegram.FormatCancelled(s.snapshot.TFR),
+			ReplyTo: s.rootMsgID,
+		}
+		cancelFuture := workflow.ExecuteActivity(s.actx, "PostMessage", cancelInput)
+
+		var cancelOut activities.PostMessageOutput
+
+		if err := cancelFuture.Get(s.ctx, &cancelOut); err != nil {
+			return waitDone, err
+		}
+
+		s.log.Info("TFR removed from the FAA list",
+			"notam_id", s.notamID,
+			"reason", removed.Reason,
+			"message_id", cancelOut.MessageID)
+
 		return waitDone, nil
 
 	case gotSync:
-		// post "TFR updated"
+		// Every poll signals every matching TFR, so most arrivals say nothing
+		// new. The fingerprint makes that a string compare instead of walking
+		// nested geometry.
+		if incoming.TFR == nil ||
+			incoming.FingerPrint == "" ||
+			incoming.FingerPrint == s.snapshot.FingerPrint {
+			s.log.Debug("sync carried no change", "notam_id", s.notamID)
+			return waitContinue, nil
+		}
+
+		// A real amendment. Work out what changed BEFORE replacing the
+		// snapshot, because Changes compares against the previous one.
+		changes := incoming.TFR.Changes(s.snapshot.TFR)
+
+		s.snapshot = incoming
+
+		updatedInput := activities.PostMessageInput{
+			Text:    telegram.FormatUpdated(s.snapshot.TFR, changes),
+			ReplyTo: s.rootMsgID,
+		}
+		updatedFuture := workflow.ExecuteActivity(s.actx, "PostMessage", updatedInput)
+
+		var updatedOut activities.PostMessageOutput
+
+		if err := updatedFuture.Get(s.ctx, &updatedOut); err != nil {
+			return waitContinue, err
+		}
+
+		s.log.Info("TFR amended",
+			"notam_id", s.notamID,
+			"changes", changes,
+			"message_id", updatedOut.MessageID)
+
 		return waitContinue, nil
 
 	case timerFired:
 		return waitTimer, nil
 
 	default:
-		// The selector resolved without any branch claiming it. Wait again
-		// rather than falsely reporting an end.
+		// Select returned without a branch claiming it, which normally means
+		// the workflow itself was cancelled. Wait again rather than falsely
+		// reporting an end.
+		s.log.Warn("selector resolved with no branch", "notam_id", s.notamID)
 		return waitContinue, nil
 	}
 }
 ```
+
+Three things to look at closely.
+
+**`if !deadline.IsZero()`** replaces the old `if tfr.HasEnd()`. The decision moved
+out to the caller, which recomputes the deadline from the current snapshot on
+every pass. `wait` just honours whatever it is handed.
+
+**The fingerprint guard is the most important four lines here.** Without it,
+every poll posts "TFR updated" — one message every five minutes, forever. The
+three conditions all mean "nothing to say": no TFR, no fingerprint, or a
+fingerprint identical to the one being held.
+
+**`changes` is computed before `s.snapshot = incoming`.** `Changes(prev)` diffs
+against the previous TFR. Swap those two lines and it diffs the new TFR against
+itself, reporting that nothing changed.
+
+### How the loop sees an amendment
+
+This is the part that looks like it cannot possibly work. The loop reads
+`s.snapshot`; `wait` writes `s.snapshot`; they are different functions. Why does
+the loop see the write?
+
+Two stars are the whole answer:
+
+```go
+s := &lifecycleState{...}            // ← & makes s a POINTER
+
+func (s *lifecycleState) wait(...)   // ← * makes this a POINTER receiver
+
+	s.snapshot = incoming            // inside wait
+```
+
+There is **one** `lifecycleState` struct in memory. The `s` in
+`TFRLifecycleWorkflow` and the `s` in `wait` are two names for that same struct,
+not two copies:
+
+```
+        ┌─────────────────────────────┐
+  s ───►│  lifecycleState             │◄─── s  (inside wait)
+        │    snapshot: {TFR, finger}  │
+        └─────────────────────────────┘
+             one struct, two names
+```
+
+So `wait` writing `s.snapshot = incoming` writes to *the* struct, and the loop
+reading `s.snapshot.TFR` on its next pass reads the same struct and sees the new
+value.
+
+**Drop either star and it silently breaks:**
+
+```go
+func (s lifecycleState) wait(...)    // VALUE receiver — gets a COPY
+```
+
+Now `s.snapshot = incoming` writes to a copy that is discarded when `wait`
+returns. The loop never sees the amendment. It compiles, the tests for the other
+paths still pass, and the bug is invisible until you test an amendment
+specifically.
+
+Same if you write `s := lifecycleState{...}` without the `&`.
+
+This is the pointer-receiver rule from Part 0.5 doing real work. `Activities`
+uses a pointer receiver so methods can **read** shared dependencies;
+`lifecycleState` uses one so a method can **write** state the caller then sees.
+
+It is also why re-reading inside the loop is safe:
+
+```go
+	for {
+		tfr := s.snapshot.TFR    // re-read each pass; wait() may have replaced it
+		...
+	}
+```
+
+That alias is fine because it is recreated every iteration. The same line
+*above* the loop would be read once and never updated — which is the staleness
+this whole part exists to remove.
 
 And the corrected caller, where "keep waiting" and "the deadline arrived" are now
 impossible to confuse:
