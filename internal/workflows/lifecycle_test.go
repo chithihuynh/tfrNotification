@@ -453,6 +453,126 @@ func TestWaitSyncIdenticalFingerprint(t *testing.T) {
 	}
 }
 
+// The wildfire grew some time burning so the shape
+// (therefore the fingerprint) is different
+func TestWaitSyncChangedFingerprint(t *testing.T) {
+	// Initalize
+	var s testsuite.WorkflowTestSuite
+	env := s.NewTestWorkflowEnvironment()
+
+	rec := newRecorder()
+	rec.register(env)
+
+	entry := faa.ListEntry{
+		NotamID: "6/5678", Type: "HAZARDS", Facility: "ZDV", State: "CO",
+		Description: "15NM W of Fort Collins, CO, Tuesday, September 22, 2026 UTC",
+	}
+
+	tfr := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+
+	if tfr.HasEnd() {
+		t.Fatal("fixture should have no end time; the whole test depends on it")
+	}
+
+	// Start TFR
+
+	// A week after it started: already burning when we first see it.
+	alreadyBurningFor := 7 * 24 * time.Hour
+	env.SetStartTime(tfr.Start.Add(alreadyBurningFor))
+
+	// Two weeks of silence. An already-active TFR has no transition to report,
+	// so there must be no second message.
+	twoWeeksIntoWorkflow := 14 * 24 * time.Hour // 21 days into time already burning
+
+	env.RegisterDelayedCallback(func() {
+		if rec.count() != 1 {
+			t.Errorf("after two weeks: %d messages, want 1", rec.count())
+		}
+	}, twoWeeksIntoWorkflow)
+
+	// Two weeks + 1 day after the fire started, it spreaded
+	amended := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+	amended.Areas[0].Shapes[0].RadiusNM = 12 // Fire grew
+
+	// a sync signal carries a whole TFRSnapshot, not a small struct
+	twoWeeksAndOneDayIntoWorkflow := twoWeeksIntoWorkflow + 24*time.Hour
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalSync, activities.TFRSnapshot{
+			TFR:         amended,
+			FingerPrint: amended.Fingerprint(),
+		})
+	}, twoWeeksAndOneDayIntoWorkflow) // 2 weeks and 1 day of buring the fire grew
+
+	// Two weeks + 1 day + 1 minute later, there should be an "updated" message sent
+	env.RegisterDelayedCallback(func() {
+		// Error if the count is not 2 ( should be for the announcement and update)
+		if rec.count() != 2 {
+			t.Errorf("after the fire grew, the fingerprinted changed so update message should be sent: %d messages, want 2", rec.count())
+		}
+		// Want 1 TFR updated and said grewf
+		if rec.countContaining("grew") == 0 {
+			t.Error("the update should say the area grew; " +
+				"an empty 'What changed' line means Changes() diffed the TFR against itself")
+		}
+
+	}, twoWeeksAndOneDayIntoWorkflow+time.Minute)
+
+	// Three weeks in: the fire is contained and the NOTAM is withdrawn
+	threeWeeksIntoWorkflow := 21 * 24 * time.Hour
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalRemoved, RemovalInfo{Reason: "fire contained"})
+	}, threeWeeksIntoWorkflow)
+
+	// Run TFR
+	env.ExecuteWorkflow(TFRLifecycleWorkflow, lifecycleInput(tfr))
+
+	// Error checks for after TFR completed
+
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete even after the removal signal")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow returned an error: %v", err)
+	}
+
+	if rec.count() != 3 {
+		t.Fatalf("got %d messages, want 3 (announcement, updated cancellation)", rec.count())
+	}
+
+	if !strings.Contains(rec.posted[0].Text, "In effect now") {
+		t.Errorf("an already-active TFR should say so:\n%s", rec.posted[0].Text)
+	}
+
+	if rec.countContaining("TFR now ACTIVE") != 0 {
+		t.Error("an already-active TFR has no transition to report, so no ACTIVE message")
+	}
+	if rec.countContaining("TFR cancelled") != 1 {
+		t.Error("want a cancellation message after the removal signal")
+	}
+
+	if rec.posted[0].ReplyTo != 0 {
+		t.Errorf("the announcement is the thread root, ReplyTo should be 0, got %d",
+			rec.posted[0].ReplyTo)
+	}
+	for i, p := range rec.posted[1:] {
+		if p.ReplyTo != 1001 {
+			t.Errorf("follow-up %d replied to %d, want the root id 1001", i+1, p.ReplyTo)
+		}
+	}
+	if rec.countContaining("grew") == 0 {
+		t.Error("the update should say the area grew; an empty 'What changed' " +
+			"line means Changes() diffed the TFR against itself")
+	}
+	if rec.countContaining("TFR ended") != 0 {
+		t.Error("the wildfire has no end time, so no timer exists and " +
+			"'TFR ended' is unreachable")
+	}
+
+}
+
+// #TODO: TestWaitSyncAddEndTimeToPermanentTFR
+// Add end time of wildfire TFR
+
 // --- helpers ---------------------------------------------------------------
 
 // lifecycleInput builds the workflow input for a parsed fixture.
