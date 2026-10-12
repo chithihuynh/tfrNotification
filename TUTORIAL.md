@@ -70,6 +70,8 @@ to know where you are.
   - [Why a new signal alone will not fix it](#why-a-new-signal-alone-will-not-fix-it)
   - [The bug](#the-bug)
   - [How the loop sees an amendment](#how-the-loop-sees-an-amendment)
+  - [What this part actually changed](#what-this-part-actually-changed)
+  - [Check your work](#check-your-work-1)
 - [ ] [Part 7 — Idempotency](#part-7--idempotency)
 - [ ] [Part 8 — The poller, and dedupe without a race](#part-8--the-poller-and-dedupe-without-a-race)
   - [Detecting removals](#detecting-removals)
@@ -3027,13 +3029,91 @@ has one branch per thing that can happen. If your return type has fewer states
 than your selector has branches, you have collapsed two outcomes into one. Count
 them.
 
-### Exercise
+### What this part actually changed
 
-Restructure your wait into a `waitResult`-returning function and add the sync
-branch. On a sync whose fingerprint differs, post an update and loop; on one
-whose fingerprint matches, post nothing and loop.
+The code above is the whole of Part 6, so here is the shape of the move rather
+than an exercise.
 
-That last case matters more than it sounds — see Part 8.
+The restructure is **separating deciding from ending**.
+
+Part 5's selector lived inline in `TFRLifecycleWorkflow`, and its `switch` both
+chose the closing message and finished the workflow:
+
+```go
+	sel.Select(ctx)
+
+	switch {
+	case gotRemoved:
+		closingText = telegram.FormatCancelled(tfr)   // decides AND ends
+	case timerFired:
+		closingText = telegram.FormatEnded(tfr)
+	}
+	// post closingText, return. the function is over.
+```
+
+There was no way to say "keep going" — every path ended the workflow.
+
+Part 6 moves that block into `wait()`, which **reports a verdict** instead:
+
+```go
+	switch {
+	case gotRemoved:
+		// post cancelled
+		return waitDone, nil        // reports: you should return
+	case gotSync:
+		// post updated
+		return waitContinue, nil    // reports: go round again
+	case timerFired:
+		return waitTimer, nil       // reports: post ENDED
+	}
+```
+
+The wait decides; the caller owns the loop. That split is what makes a third
+outcome expressible at all.
+
+### Check your work
+
+Three behaviours, and a test for each.
+
+| Scenario | Expected |
+|---|---|
+| sync with an **identical** fingerprint | no message at all |
+| sync with a **changed** fingerprint | "✏️ TFR updated", then carry on waiting |
+| sync that **adds** an end time to a permanent TFR | "updated", then later "ended" — not "cancelled" |
+
+The first matters more than it sounds. Once Part 8's poller exists, **every poll
+signals every matching TFR**, so most syncs carry data identical to what the
+workflow already holds. Without the fingerprint guard that is a "TFR updated"
+message every five minutes, forever.
+
+The third is the payoff — the exact bug this part was built to fix.
+
+Two mechanics on top of what Part 5's tests already use. A sync carries a whole
+snapshot rather than a small struct:
+
+```go
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalSync, activities.TFRSnapshot{
+			TFR:         amended,
+			FingerPrint: amended.Fingerprint(),
+		})
+	}, someOffset)
+```
+
+And to build `amended`, load the fixture a second time and mutate it:
+
+```go
+	amended := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+	newEnd := amended.Start.Add(14 * 24 * time.Hour)
+	amended.End = &newEnd        // the wildfire now has an end time
+```
+
+`amended.Fingerprint()` then returns a different hash, because `End` moved from
+nil to a real time. That difference is what gets it past the guard.
+
+> For the "identical fingerprint" test, signal the **original** snapshot — the
+> same one the workflow started with. Its fingerprint matches, the guard catches
+> it, and the assertion is that the message count did not change.
 
 ---
 
