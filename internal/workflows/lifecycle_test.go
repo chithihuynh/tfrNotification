@@ -392,6 +392,67 @@ func TestLifecycleRemovedAfterStart(t *testing.T) {
 	}
 }
 
+// Test cases for sync scenarios
+
+// If wse sysnc with an identical TFR fingerprint, then no message should be sent.
+// Using a football game that was created a few days ahead,
+// check again before the game starts to make sure there hasnt been another
+// announcement
+func TestWaitSyncIdenticalFingerprint(t *testing.T) {
+	// Initalize
+	var s testsuite.WorkflowTestSuite
+	env := s.NewTestWorkflowEnvironment()
+
+	rec := newRecorder()
+	rec.register(env)
+
+	tfr := loadTFR(t, "detail_6_1234_football.xml", faa.ListEntry{
+		NotamID: "6/1234", Type: "SECURITY", Facility: "ZDV", State: "CO",
+		Description: "Folsom Field Stadium, Boulder, CO, Saturday, October 3, 2026 UTC",
+	})
+
+	// Start TFR
+	startClock := tfr.Start.Add(-5 * 24 * time.Hour) // Initalized/created the tfr 5 days before the start time
+	env.SetStartTime(startClock)
+
+	// The snapshot the workflow started wiht. Signalling THIS back is what
+	// the poller does every five minutes when nothing has changed
+	originalActivity := activities.TFRSnapshot{
+		TFR:         tfr,
+		FingerPrint: tfr.Fingerprint(),
+	}
+
+	// Two days in, well before the kickoff: the poller says hello.
+	clockOffset := 2 * 24 * time.Hour
+
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalSync, originalActivity)
+	}, clockOffset)
+
+	// A minute later: nothing should changed.
+	env.RegisterDelayedCallback(func() {
+		// Error if the count isnt 1 (should only be when the football
+		//  tfr was created/init)
+		if rec.count() != 1 {
+			t.Errorf("after an identical sync: %d messages, want 1", rec.count())
+		}
+		// The only message should be
+		if rec.countContaining("TFR updated") != 0 {
+			t.Error("an identical sync must not post an update")
+		}
+	}, clockOffset+time.Minute)
+
+	env.ExecuteWorkflow(TFRLifecycleWorkflow, lifecycleInput(tfr))
+
+	// The sync changed nothing, so this is the normal three.
+	if rec.count() != 3 {
+		t.Fatalf("got %d messages want 3 (New, ACTIVE, ENDED)", rec.count())
+	}
+	if rec.countContaining("TFR updated") != 0 {
+		t.Error("no update should ever have been posted")
+	}
+}
+
 // --- helpers ---------------------------------------------------------------
 
 // lifecycleInput builds the workflow input for a parsed fixture.
