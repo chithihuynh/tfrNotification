@@ -7,6 +7,61 @@ Tick with an `x` as you go.
 
 ## Worth thinking about
 
+- [ ] **WAIT 1 ignores amendments** — `internal/workflows/lifecycle.go`
+
+  The start wait (`startSel`) has branches for the start timer and `removedCh`,
+  but **not `syncCh`**. So a `tfr-sync` signal arriving before the TFR starts
+  sits in the mailbox until the workflow reaches WAIT 2.
+
+  Seen in the log of `TestWaitSyncIdenticalFingerprint`: the signal was sent at
+  simulated t=48h and not read until t=120h, after ACTIVE had already been
+  posted.
+
+  ```
+  t=48h      Auto fire timer TimerID 0    ← the signal was sent
+  t=120h     TFR became active
+             sync carries no change        ← only read here, 72h later
+  ```
+
+  Harmless for an identical sync. Not harmless for an amendment that moves the
+  **start time**: WAIT 1 fires on the original timer and posts
+  "🟢 TFR now ACTIVE" days early, because it never learned the kickoff moved.
+
+  Same shape as the Part 5 bug where `workflow.Sleep` ignored signals, one level
+  up. Nothing in Parts 7–12 addresses it — this is a gap in the tutorial, not
+  deliberate staging.
+
+  **The fix**, now that `wait()` exists, replaces the whole WAIT 1 block —
+  `startSel`, both flags, the early-return cancellation post:
+
+  ```go
+  for s.snapshot.TFR.Start.After(workflow.Now(ctx)) {
+      result, err := s.wait(s.snapshot.TFR.Start)
+      if err != nil {
+          return err
+      }
+      if result == waitDone {
+          return nil          // cancelled before it started
+      }
+      if result == waitTimer {
+          break               // the start arrived
+      }
+      // waitContinue: an amendment may have MOVED the start time, so re-test
+      // the loop condition rather than assuming we are now active.
+  }
+  // post ACTIVE
+  ```
+
+  One wait, two loops, three branches throughout. That is what the reference
+  implementation does — see `git show tfrBase:internal/workflows/lifecycle.go`.
+
+  One wrinkle: `wait()` logs `"waiting for the TFR to end"`, which is wrong when
+  it is waiting for a start. Parameterise the message, or make it neutral.
+
+  A test worth adding alongside it: amend the start time while pending, and
+  assert ACTIVE is posted at the **new** start, not the original.
+
+
 - [ ] **Burn `iota` 0 in `waitResult`** — `internal/workflows/lifecycle.go`
 
   `iota` starts at 0, and 0 is `int`'s zero value. So any path that returns a
