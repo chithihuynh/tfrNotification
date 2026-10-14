@@ -570,8 +570,144 @@ func TestWaitSyncChangedFingerprint(t *testing.T) {
 
 }
 
-// #TODO: TestWaitSyncAddEndTimeToPermanentTFR
-// Add end time of wildfire TFR
+// A wildfire TFR is filed with no end time. Part way through, the FAA amends it
+// to publish one. The workflow must arm a timer it did not have before, and
+// close out with "ended" rather than "cancelled".
+//
+// This is the test that needs no removal signal. The amendment supplies the
+// workflow's own way out, which is the point: a wait that can be rebuilt from
+// new information.
+func TestWaitSyncAddEndTime(t *testing.T) {
+	var s testsuite.WorkflowTestSuite
+	env := s.NewTestWorkflowEnvironment()
+
+	rec := newRecorder()
+	rec.register(env)
+
+	entry := faa.ListEntry{
+		NotamID: "6/5678", Type: "HAZARDS", Facility: "ZDV", State: "CO",
+		Description: "15NM W of Fort Collins, CO, Tuesday, September 22, 2026 UTC",
+	}
+
+	tfr := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+
+	if tfr.HasEnd() {
+		t.Fatal("fixture should have no end time; the whole test depends on it")
+	}
+
+	// Wildfire TFRs are effective within minutes of being issued, so one is
+	// always already active by the time a poll finds it. A week makes that
+	// unambiguous.
+	workflowStart := tfr.Start.Add(7 * 24 * time.Hour)
+	env.SetStartTime(workflowStart)
+
+	// Offsets from the workflow's start, not from when the fire began.
+	const (
+		quietCheck = 14 * 24 * time.Hour // nothing should have happened yet
+		amendAt    = 15 * 24 * time.Hour // the FAA publishes an end date
+		newEndAt   = 21 * 24 * time.Hour // six days after the amendment
+	)
+
+	// An already-active TFR has no start transition to report, so the
+	// announcement should be the only message so far.
+	env.RegisterDelayedCallback(func() {
+		if rec.count() != 1 {
+			t.Errorf("two weeks in: %d messages, want 1", rec.count())
+		}
+		if rec.countContaining("TFR updated") != 0 {
+			t.Error("no sync has been sent yet, so no update is possible")
+		}
+	}, quietCheck)
+
+	// The amended TFR must be a SEPARATE object from the one the workflow
+	// holds. Mutating the shared pointer would leave Changes() diffing the TFR
+	// against itself, and the "What changed" line would come out empty.
+	amended := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+
+	newEnd := workflowStart.Add(newEndAt)
+	amended.End = &newEnd
+
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalSync, activities.TFRSnapshot{
+			TFR:         amended,
+			FingerPrint: amended.Fingerprint(),
+		})
+	}, amendAt)
+
+	// A minute after the amendment: the update is out, nothing has closed the
+	// TFR yet. The minute matters — two callbacks at the same offset have no
+	// guaranteed order, so this could otherwise run before the signal lands.
+	env.RegisterDelayedCallback(func() {
+		if rec.count() != 2 {
+			t.Errorf("just after the amendment: %d messages, want 2", rec.count())
+		}
+		if rec.countContaining("TFR updated") == 0 {
+			t.Error("adding an end time is a real change and should post an update")
+		}
+	}, amendAt+time.Minute)
+
+	// No removal signal. The timer armed by the amendment is what ends this.
+	env.ExecuteWorkflow(TFRLifecycleWorkflow, lifecycleInput(tfr))
+
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("the amendment armed a timer at +21d, so the workflow should have " +
+			"ended on its own without any removal signal")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow returned an error: %v", err)
+	}
+
+	if rec.count() != 3 {
+		t.Fatalf("got %d messages, want 3 (announcement, updated, ended)", rec.count())
+	}
+
+	// --- what should have happened ---------------------------------------
+
+	if !strings.Contains(rec.posted[0].Text, "End time: unknown") {
+		t.Errorf("the TFR had no end time when announced, so the message should "+
+			"say so:\n%s", rec.posted[0].Text)
+	}
+	if rec.countContaining("TFR updated") != 1 {
+		t.Error("want exactly one update message")
+	}
+	if rec.countContaining("TFR ended") != 1 {
+		t.Error("the amended end time was reached, so the TFR ended normally")
+	}
+
+	// The announcement is the thread root; both follow-ups hang off it rather
+	// than off each other.
+	if rec.posted[0].ReplyTo != 0 {
+		t.Errorf("the announcement is the thread root, got ReplyTo %d",
+			rec.posted[0].ReplyTo)
+	}
+	for i, p := range rec.posted[1:] {
+		if p.ReplyTo != 1001 {
+			t.Errorf("follow-up %d replied to %d, want the root id 1001", i+1, p.ReplyTo)
+		}
+	}
+
+	// --- what should NOT have happened ------------------------------------
+
+	if rec.countContaining("TFR cancelled") != 0 {
+		t.Error("this TFR expired at its amended end time. A cancellation here " +
+			"means the sync never reached the workflow, leaving a removal signal " +
+			"as the only way out")
+	}
+	if rec.countContaining("TFR now ACTIVE") != 0 {
+		t.Error("an already-active TFR has no start transition to report")
+	}
+
+	// Proves Changes() compared two distinct TFRs. Every other assertion above
+	// would still pass with an empty diff.
+	if rec.countContaining("an end time was added") == 0 {
+		t.Error("the update should name what changed; an empty 'What changed' " +
+			"line means Changes() diffed the TFR against itself")
+	}
+
+	for i, p := range rec.posted {
+		t.Logf("message %d (reply_to %d):\n%s", i+1, p.ReplyTo, p.Text)
+	}
+}
 
 // --- helpers ---------------------------------------------------------------
 

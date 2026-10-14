@@ -65,7 +65,7 @@ to know where you are.
 
 **Make it correct** — the four bugs I actually shipped
 
-- [ ] [Part 6 — The bug that ate my "ended" message](#part-6--the-bug-that-ate-my-ended-message)
+- [x] [Part 6 — The bug that ate my "ended" message](#part-6--the-bug-that-ate-my-ended-message)
   - [Why Part 5 is not enough](#why-part-5-is-not-enough)
   - [Why a new signal alone will not fix it](#why-a-new-signal-alone-will-not-fix-it)
   - [The bug](#the-bug)
