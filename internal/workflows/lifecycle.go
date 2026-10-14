@@ -44,7 +44,7 @@ type lifecycleState struct {
 
 	// snapshot is the CURRENT view of the TFR. Replaced whenever a sync signal
 	// brings an amendment - which is exactly why in.Snapshot is not enough.
-	snapshot activities.TFRSnapshot
+	snapshot activities.TFRSnapshot2-
 
 	// rootMsgId is the announcement's Telegram message id. Every follow-up
 	// replies to it, so wait() needs it to thread what it posts.

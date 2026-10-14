@@ -50,8 +50,18 @@ func FormatMT(t time.Time) string {
 	return t.In(loc).Format(timeLayout)
 }
 
-// Step names the lifecycle event a message reports. It doubles as the
-// idempotency key suffix, so each step posts at most once per TFR.
+// Step names the lifecycle event a message reports. It forms the first part of
+// an idempotency key.
+//
+// Most steps occur at most once per TFR — a TFR is announced once, becomes
+// active once, and ends or is cancelled once. For those the step name alone
+// identifies the message.
+//
+// StepUpdated is the exception: the FAA may amend a TFR any number of times,
+// and every amendment deserves its own message. It must therefore be qualified
+// by something that distinguishes one amendment from the next. The snapshot's
+// fingerprint serves, because it is derived from the TFR's content and is
+// recorded in workflow history, so a replay rebuilds the same key.
 type Step string
 
 const (
