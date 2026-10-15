@@ -1,6 +1,7 @@
 package workflows
 
 import (
+	"fmt"
 	"time"
 
 	"go.temporal.io/sdk/log"
@@ -44,7 +45,7 @@ type lifecycleState struct {
 
 	// snapshot is the CURRENT view of the TFR. Replaced whenever a sync signal
 	// brings an amendment - which is exactly why in.Snapshot is not enough.
-	snapshot activities.TFRSnapshot2-
+	snapshot activities.TFRSnapshot
 
 	// rootMsgId is the announcement's Telegram message id. Every follow-up
 	// replies to it, so wait() needs it to thread what it posts.
@@ -96,25 +97,19 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 	// start time and re-asking would always answer no.
 	announcedBeforeStart := now.Before(in.Snapshot.TFR.Start)
 
-	newInput := activities.PostMessageInput{
-		Text: telegram.FormatNew(s.snapshot.TFR, now),
-	}
-
-	newFuture := workflow.ExecuteActivity(s.actx, "PostMessage", newInput)
-
-	var newOut activities.PostMessageOutput
-	err := newFuture.Get(ctx, &newOut)
+	// rootMessageID is still zero here, so post sends this one unthreaded.
+	newID, err := s.post(telegram.StepNew, telegram.FormatNew(s.snapshot.TFR, now))
 	if err != nil {
 		return err
 	}
 
 	// This first message is the thread root. Every follow-up replies to it
-	s.rootMessageID = newOut.MessageID
+	s.rootMessageID = newID
 
 	s.log.Info(
 		"announced TFR",
 		"notam_id", in.NotamID,
-		"message_id", newOut.MessageID,
+		"message_id", newID,
 		"before_start", announcedBeforeStart)
 
 	// --- 2. Wait for the start time, then say it is active -----------------
@@ -152,15 +147,8 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 		if removedWhileWaiting {
 			// Cancelled before it ever started. Post and stop - there is no
 			// ACTIVE message and no end to wait for.
-			cancelInput := activities.PostMessageInput{
-				Text:    telegram.FormatCancelled(s.snapshot.TFR),
-				ReplyTo: s.rootMessageID,
-			}
-			cancelFuture := workflow.ExecuteActivity(s.actx, "PostMessage", cancelInput)
-
-			var cancelOut activities.PostMessageOutput
-			err = cancelFuture.Get(ctx, &cancelOut)
-			if err != nil {
+			if _, err := s.post(telegram.StepCancelled,
+				telegram.FormatCancelled(s.snapshot.TFR)); err != nil {
 				return err
 			}
 
@@ -172,19 +160,13 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 		// Ex: Football game TFR announced a 2 days before.
 		//   Now 2 days after it is active
 		if reachedStart {
-			activeInput := activities.PostMessageInput{
-				Text:    telegram.FormatActive(s.snapshot.TFR),
-				ReplyTo: s.rootMessageID,
-			}
-			activeFuture := workflow.ExecuteActivity(s.actx, "PostMessage", activeInput)
-
-			var activeOut activities.PostMessageOutput
-			err = activeFuture.Get(ctx, &activeOut)
+			activeID, err := s.post(telegram.StepActive,
+				telegram.FormatActive(s.snapshot.TFR))
 			if err != nil {
 				return err
 			}
 
-			s.log.Info("TFR became active", "notam_id", in.NotamID, "message_id", activeOut.MessageID, "reply_to", s.rootMessageID)
+			s.log.Info("TFR became active", "notam_id", in.NotamID, "message_id", activeID, "reply_to", s.rootMessageID)
 		}
 
 	}
@@ -215,23 +197,14 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 		}
 
 		// --- 4. Only waitTimer reaches here: the TFR expired --------------
-		endedInput := activities.PostMessageInput{
-			Text:    telegram.FormatEnded(tfr),
-			ReplyTo: s.rootMessageID,
-		}
-
-		endedFuture := workflow.ExecuteActivity(s.actx, "PostMessage", endedInput)
-
-		var endedOut activities.PostMessageOutput
-
-		err = endedFuture.Get(s.ctx, &endedOut)
+		endedID, err := s.post(telegram.StepEnded, telegram.FormatEnded(tfr))
 		if err != nil {
 			return err
 		}
 
 		s.log.Info("TFR reached its end time",
 			"notam_id", s.notamID,
-			"message_id", endedOut.MessageID)
+			"message_id", endedID)
 
 		return nil
 
@@ -240,6 +213,31 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 }
 
 // Helper functions
+
+// post sends one lifecycle message and returns its Telegram message id.
+//
+// Every follow-up threads under the announcement, and rootMessageID is zero
+// until the announcement itself completes — so passing it unconditionally
+// gives an unthreaded post for the announcement and a threaded one for
+// everything after, with no decision at the call site.
+//
+// step names the message. It does not affect what is sent; it is there so a
+// failure says which message failed.
+func (s *lifecycleState) post(step telegram.Step, text string) (int64, error) {
+	in := activities.PostMessageInput{
+		Text:    text,
+		ReplyTo: s.rootMessageID,
+	}
+
+	future := workflow.ExecuteActivity(s.actx, "PostMessage", in)
+
+	var out activities.PostMessageOutput
+	if err := future.Get(s.ctx, &out); err != nil {
+		return 0, fmt.Errorf("post %s: %w", step, err)
+	}
+
+	return out.MessageID, nil
+}
 
 // wait blocks until one of three things happens: the deadline arrives, the TFR
 // is removed from the FAA list, or an amendment comes in.
@@ -304,22 +302,16 @@ func (s *lifecycleState) wait(deadline time.Time) (waitResult, error) {
 
 	switch {
 	case gotRemoved:
-		cancelInput := activities.PostMessageInput{
-			Text:    telegram.FormatCancelled(s.snapshot.TFR),
-			ReplyTo: s.rootMessageID,
-		}
-		cancelFuture := workflow.ExecuteActivity(s.actx, "PostMessage", cancelInput)
-
-		var cancelOut activities.PostMessageOutput
-
-		if err := cancelFuture.Get(s.ctx, &cancelOut); err != nil {
+		cancelID, err := s.post(telegram.StepCancelled,
+			telegram.FormatCancelled(s.snapshot.TFR))
+		if err != nil {
 			return waitDone, err
 		}
 
 		s.log.Info("TFR removed from the FAA list",
 			"notam_id", s.notamID,
 			"reason", removed.Reason,
-			"message_id", cancelOut.MessageID)
+			"message_id", cancelID)
 
 		return waitDone, nil
 	case gotSync:
@@ -341,22 +333,16 @@ func (s *lifecycleState) wait(deadline time.Time) (waitResult, error) {
 
 		s.snapshot = incoming
 
-		updatedInput := activities.PostMessageInput{
-			Text:    telegram.FormatUpdated(s.snapshot.TFR, changes),
-			ReplyTo: s.rootMessageID,
-		}
-		updatedFuture := workflow.ExecuteActivity(s.actx, "PostMessage", updatedInput)
-
-		var updatedOut activities.PostMessageOutput
-
-		if err := updatedFuture.Get(s.ctx, &updatedOut); err != nil {
+		updatedID, err := s.post(telegram.StepUpdated,
+			telegram.FormatUpdated(s.snapshot.TFR, changes))
+		if err != nil {
 			return waitContinue, err
 		}
 
 		s.log.Info("TFR amended",
 			"notam_id", s.notamID,
 			"changes", changes,
-			"message_id", updatedOut.MessageID) // #TODO: WHy doesnt PostMessageInput have a MessageID like PostMessageOutput
+			"message_id", updatedID)
 
 		return waitContinue, nil
 
