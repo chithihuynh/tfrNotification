@@ -51,6 +51,15 @@ type lifecycleState struct {
 	// replies to it, so wait() needs it to thread what it posts.
 	rootMessageID int64
 
+	// postedSteps maps a post key to the Telegram message id that key produced.
+	//
+	// This is the durable half of the idempotency story. It is ordinary Go
+	// memory, but every entry was written from an activity result that is
+	// recorded in workflow history — so a replay walks the same path and
+	// rebuilds the identical map. A step that was posted in a previous worker's
+	// lifetime is still known to be posted after a restart.
+	postedSteps map[string]int64
+
 	// The signal mailboxes, fetched once at startup.
 	removedCh workflow.ReceiveChannel
 	syncCh    workflow.ReceiveChannel
@@ -76,11 +85,12 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 		actx: workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 			StartToCloseTimeout: 2 * time.Minute,
 		}),
-		log:       workflow.GetLogger(ctx),
-		notamID:   in.NotamID,
-		snapshot:  in.Snapshot,
-		removedCh: workflow.GetSignalChannel(ctx, SignalRemoved),
-		syncCh:    workflow.GetSignalChannel(ctx, SignalSync),
+		log:         workflow.GetLogger(ctx),
+		notamID:     in.NotamID,
+		snapshot:    in.Snapshot,
+		postedSteps: make(map[string]int64),
+		removedCh:   workflow.GetSignalChannel(ctx, SignalRemoved),
+		syncCh:      workflow.GetSignalChannel(ctx, SignalSync),
 	}
 
 	// Whichever wait receives the sigal decodes into this. Declared up here
@@ -224,6 +234,19 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 // step names the message. It does not affect what is sent; it is there so a
 // failure says which message failed.
 func (s *lifecycleState) post(step telegram.Step, text string) (int64, error) {
+	key := s.postKey(step)
+
+	// Already sent in this workflow's life — possibly in a previous worker's
+	// life, since history replays into this map. Hand back the original id so
+	// threading still works, and do not call the activity at all.
+	if id, ok := s.postedSteps[key]; ok {
+		s.log.Debug("step already posted; skipping",
+			"notam_id", s.notamID,
+			"key", key,
+			"message_id", id)
+		return id, nil
+	}
+
 	in := activities.PostMessageInput{
 		Text:    text,
 		ReplyTo: s.rootMessageID,
@@ -236,7 +259,28 @@ func (s *lifecycleState) post(step telegram.Step, text string) (int64, error) {
 		return 0, fmt.Errorf("post %s: %w", step, err)
 	}
 
+	// Record only after the activity has definitely succeeded. Recording
+	// before would suppress a retry of a post that never landed.
+	s.postedSteps[key] = out.MessageID
+
 	return out.MessageID, nil
+}
+
+// postKey is the identity of a message, used both to remember what has been
+// sent and as the activity's idempotency key.
+//
+// Most steps occur at most once per TFR, so the step name alone identifies
+// them. StepUpdated is the exception: the FAA may amend a TFR repeatedly and
+// every amendment deserves its own message, so it is qualified by the
+// fingerprint of the amendment being announced.
+//
+// Callers must therefore replace s.snapshot BEFORE posting an update, which
+// the sync branch of wait() already does.
+func (s *lifecycleState) postKey(step telegram.Step) string {
+	if step == telegram.StepUpdated {
+		return string(step) + ":" + s.snapshot.FingerPrint
+	}
+	return string(step)
 }
 
 // wait blocks until one of three things happens: the deadline arrives, the TFR
