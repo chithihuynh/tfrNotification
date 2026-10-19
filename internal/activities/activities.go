@@ -21,6 +21,15 @@ type Activities struct {
 type PostMessageInput struct {
 	Text    string `json:"text"`
 	ReplyTo int64  `json:"reply_to"`
+
+	// IdempotencyKey identifies this message globally. The Telegram client
+	// keeps an in-process map from key to message id, so a retry that lands on
+	// the same worker returns the original id instead of sending again.
+	//
+	// It must be stable across retries of the same logical message and
+	// distinct for every different message, including messages from other
+	// TFRs' workflows — the client is shared by all of them.
+	IdempotencyKey string `json:"idempotency_key"`
 }
 
 type PostMessageOutput struct {
