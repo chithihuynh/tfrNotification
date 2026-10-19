@@ -36,15 +36,22 @@ type PostMessageOutput struct {
 	MessageID int64 `json:"message_id"`
 }
 
+// PostMessage sends one message to the Telegram channel and returns its id.
+//
+// The idempotency key is passed straight through to the client, which keeps an
+// in-process map from key to message id. That absorbs a Temporal retry landing
+// on this same worker; a retry on a different worker, or after a restart, has
+// no such memory and will send again.
 func (a *Activities) PostMessage(ctx context.Context, in PostMessageInput) (*PostMessageOutput, error) {
 	id, err := a.Telegram.Send(ctx, telegram.SendRequest{
-		Text:    in.Text,
-		ReplyTo: in.ReplyTo,
+		Text:           in.Text,
+		ReplyTo:        in.ReplyTo,
+		IdempotencyKey: in.IdempotencyKey,
 	})
 	if err != nil {
 		return nil, err
 	}
-	fmt.Printf("%+v\n", a)
+
 	return &PostMessageOutput{MessageID: id}, nil
 }
 
