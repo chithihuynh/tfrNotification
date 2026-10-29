@@ -67,9 +67,9 @@ type lifecycleState struct {
 	postedSteps map[string]int64
 
 	// amendments counts the sync signals that carried a genuine change. It
-	// qualifies StepUpdates's post key so that each amendment is a distinct
+	// qualifies StepUpdated's post key so that each amendment is a distinct
 	// message - including one that reverts the TFR to a state it held before,
-	// which a contect hash could not distinguish from the earlier message.
+	// which a content hash could not distinguish from the earlier message.
 	amendments int
 
 	// The signal mailboxes, fetched once at startup.

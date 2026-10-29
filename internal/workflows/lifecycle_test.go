@@ -709,6 +709,127 @@ func TestWaitSyncAddEndTime(t *testing.T) {
 	}
 }
 
+// --- an amendment that reverts to an earlier state -------------------------
+
+// The FAA may amend a TFR back to a shape it held before. Each amendment is
+// still a distinct event and deserves its own message, so the post key must
+// count amendments rather than hash their content: a content hash repeats when
+// content repeats, and the repeated key would suppress the message.
+//
+// Three amendments, the first and third identical. All three must be posted.
+func TestWaitSyncRevertedAmendment(t *testing.T) {
+	var s testsuite.WorkflowTestSuite
+	env := s.NewTestWorkflowEnvironment()
+
+	rec := newRecorder()
+	rec.register(env)
+
+	entry := faa.ListEntry{
+		NotamID: "6/5678", Type: "HAZARDS", Facility: "ZDV", State: "CO",
+		Description: "15NM W of Fort Collins, CO, Tuesday, September 22, 2026 UTC",
+	}
+
+	tfr := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+
+	// withRadius loads a FRESH copy of the fixture at a given radius. A fresh
+	// copy per amendment is essential: handing the workflow the same pointer it
+	// already holds would make Changes() diff a TFR against itself.
+	withRadius := func(nm float64) *faa.TFR {
+		amended := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+		amended.Areas[0].Shapes[0].RadiusNM = nm
+		return amended
+	}
+
+	grown := withRadius(12)
+	shrunk := withRadius(5)
+	grownAgain := withRadius(12)
+
+	// The premise of the test. If these two differed, the reverted-key
+	// collision could not arise and the test would prove nothing.
+	if grown.Fingerprint() != grownAgain.Fingerprint() {
+		t.Fatal("amendments 1 and 3 must have identical fingerprints for this " +
+			"test to exercise the collision")
+	}
+	if shrunk.Fingerprint() == grown.Fingerprint() {
+		t.Fatal("amendment 2 must differ, or the sync guard discards it")
+	}
+
+	// Alrady burning when first seen, so there is no ACTIVE transition.
+	env.SetStartTime(tfr.Start.Add(7 * 24 * time.Hour))
+
+	const (
+		grewAt      = 5 * 24 * time.Hour
+		shrankAt    = 7 * 24 * time.Hour
+		grewAgainAt = 9 * 24 * time.Hour
+		withdrawnAt = 11 * 24 * time.Hour
+	)
+
+	sync := func(amended *faa.TFR) func() {
+		return func() {
+			env.SignalWorkflow(SignalSync, activities.TFRSnapshot{
+				TFR:         amended,
+				FingerPrint: amended.Fingerprint(),
+			})
+		}
+	}
+
+	env.RegisterDelayedCallback(sync(grown), grewAt)
+	env.RegisterDelayedCallback(sync(shrunk), shrankAt)
+	env.RegisterDelayedCallback(sync(grownAgain), grewAgainAt)
+
+	// Mid-flight: two amendments posted, the third not yet sent.
+	env.RegisterDelayedCallback(func() {
+		if rec.count() != 3 {
+			t.Errorf("after two amendments: %d messages, want 3", rec.count())
+		}
+	}, shrankAt+time.Minute)
+
+	// No end time on this fixture, so a removal is the only way out.
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalRemoved, RemovalInfo{Reason: "fire contained"})
+	}, withdrawnAt)
+
+	env.ExecuteWorkflow(TFRLifecycleWorkflow, lifecycleInput(tfr))
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow returned an error: %v", err)
+	}
+
+	// --- the assertion this test exists for ------------------------------
+	if rec.countContaining("TFR updated") != 3 {
+		t.Errorf("got %d update messages, want 3. A missing third update means "+
+			"the post key repeated for the reverted amendment, so the message "+
+			"was treated as one already sent",
+			rec.countContaining("TFR updated"))
+	}
+
+	if rec.count() != 5 {
+		t.Fatalf("got %d messages, want 5 (announcement, 3 updates, cancelled)",
+			rec.count())
+	}
+
+	// --- each amendment said the right thing ------------------------------
+	if rec.countContaining("area grew from 5 to 12 NM radius") != 2 {
+		t.Error("amendments 1 and 3 both grew the area from 5 to 12 NM")
+	}
+	if rec.countContaining("area shrank from 12 to 5 NM radius") != 1 {
+		t.Error("amendment 2 shrank the area from 12 to 5 NM")
+	}
+
+	// All four follow-ups thread under the announcement.
+	for i, p := range rec.posted[1:] {
+		if p.ReplyTo != 1001 {
+			t.Errorf("follow-up %d replied to %d, want the root id 1001", i+1, p.ReplyTo)
+		}
+	}
+
+	for i, p := range rec.posted {
+		t.Logf("message %d (reply_to %d, key %q):\n%s",
+			i+1, p.ReplyTo, p.IdempotencyKey, p.Text)
+	}
+
+}
+
 // --- helpers ---------------------------------------------------------------
 
 // lifecycleInput builds the workflow input for a parsed fixture.

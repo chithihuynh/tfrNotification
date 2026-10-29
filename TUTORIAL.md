@@ -72,7 +72,17 @@ to know where you are.
   - [How the loop sees an amendment](#how-the-loop-sees-an-amendment)
   - [What this part actually changed](#what-this-part-actually-changed)
   - [Check your work](#check-your-work-1)
-- [ ] [Part 7 — Idempotency](#part-7--idempotency)
+- [x] [Part 7 — Idempotency](#part-7--idempotency)
+  - [The window](#the-window)
+  - [Two defences, two different windows](#two-defences-two-different-windows)
+  - [Step: the vocabulary both defences need](#step-the-vocabulary-both-defences-need)
+  - [One post method](#one-post-method)
+  - [Defence B: a durable map](#defence-b-a-durable-map)
+  - [Defence A: the idempotency key](#defence-a-the-idempotency-key)
+  - [Naming a repeatable step](#naming-a-repeatable-step)
+  - [Threading](#threading)
+  - [The gap neither defence closes](#the-gap-neither-defence-closes)
+  - [Check your work](#check-your-work-2)
 - [ ] [Part 8 — The poller, and dedupe without a race](#part-8--the-poller-and-dedupe-without-a-race)
   - [Detecting removals](#detecting-removals)
 - [ ] [Part 9 — The determinism trap](#part-9--the-determinism-trap)
@@ -3119,55 +3129,530 @@ nil to a real time. That difference is what gets it past the guard.
 
 ## Part 7 — Idempotency
 
-Activities are **at-least-once**. An activity that posts a message, succeeds,
-and then has its result lost to a network blip will be retried — and post twice.
+### The window
 
-Two layers, protecting different things.
+Activities are **at-least-once**. Not "usually once" — at-least-once is a
+guarantee with a hole in it, and the hole is unavoidable.
 
-**Durable, in workflow state:** record each step's message id.
+Here is the full round trip of one `PostMessage`:
+
+1. The workflow asks the server to schedule a `PostMessage` activity task.
+2. A worker picks it up and runs your `PostMessage` function.
+3. Inside it, `a.Telegram.Send(...)` POSTs to Telegram. Telegram accepts it and
+   returns message id `1003`. **The message is now visible in the channel.**
+4. `PostMessage` returns `&PostMessageOutput{MessageID: 1003}`.
+5. The worker sends `RespondActivityTaskCompleted` back to the server.
+6. The server writes `ActivityTaskCompleted` into history.
+7. The workflow's `Get` unblocks with `1003`.
+
+Now kill the worker between **3** and **5**. Or just lose that one response.
+
+Telegram has the message. The server does not know. From the server's point of
+view the activity was handed out and never came back — so after
+`StartToCloseTimeout` it **schedules the task again**, a worker runs
+`PostMessage` again, and your channel reads:
+
+```
+✅ TFR ended — Fort Collins, CO        ← reply to 1001
+✅ TFR ended — Fort Collins, CO        ← reply to 1001, again
+```
+
+The lost response can be on either leg:
+
+```
+PostMessage ──HTTP──> Telegram                    leg 1
+     worker  <─ok, id=1003──                       leg 1 response
+     worker ──RespondCompleted──> Temporal server  leg 2
+```
+
+Lose leg 1's response and the activity returns an error, though Telegram already
+has the message. Lose leg 2 and the activity *succeeded from its own point of
+view* and is retried anyway. No error handling inside `PostMessage` can see the
+second case.
+
+> **An error from a network call means "I don't know", not "it didn't happen".**
+> Everything in this part follows from taking that seriously.
+
+**This is not a replay problem.** On replay, activities are not re-executed —
+their results are read from history. Replay is duplicate-free by construction.
+The duplicate here comes from the gap between a side effect landing in the world
+and its result landing in history.
+
+### Two defences, two different windows
+
+They are not two layers over the same hole.
+
+| | Defence A | Defence B |
+|---|---|---|
+| Lives in | `telegram.Client` (the activity) | `lifecycleState` (the workflow) |
+| Shape | in-memory `map[key]messageID` | `postedSteps map[string]int64` |
+| Stops | Temporal retrying *one* `ExecuteActivity` call | *your workflow code* asking for the same step twice |
+| Survives a worker restart? | no — plain memory | yes — rebuilt from history on replay |
+| Strength | best-effort | durable |
+
+**Why B cannot do A's job.** When Temporal retries an activity, the workflow
+never finds out. Attempts 1, 2 and 3 all sit underneath a single
+`ExecuteActivity` line. `Get` unblocks once, with the final attempt's result,
+and history holds exactly one `ActivityTaskScheduled` and one
+`ActivityTaskCompleted`. A durable map in workflow state gets one chance to
+record one result for what was, as far as it can tell, one call. The retry
+happened below its floor.
+
+**Why A cannot do B's job.** The client's map is ordinary Go memory in the worker
+process. Restart and it is empty. It also knows nothing about lifecycle stages —
+only keys and ids.
+
+**So what is B for?** A different bug class: your own logic reaching the same
+post site twice.
+
+- Part 6's `for` loop, with one wrong `continue`, posting ENDED again
+- Part 11's `ContinueAsNew` starting a fresh run that re-announces a TFR
+- a redeploy of changed workflow code while hundreds of workflows are mid-flight
+
+None of those are retries.
+
+### Step: the vocabulary both defences need
+
+`telegram.Step` already exists, from when the formatters were built:
 
 ```go
-type lifecycleState struct {
-    postedSteps map[string]int64   // step name -> Telegram message id
-}
+type Step string
 
-func (s *lifecycleState) post(step telegram.Step, text string, replyTo int64) (int64, error) {
-    if id, ok := s.postedSteps[string(step)]; ok {
-        return id, nil     // already posted; never ask again
+const (
+    StepNew       Step = "new"
+    StepActive    Step = "active"
+    StepUpdated   Step = "updated"
+    StepEnded     Step = "ended"
+    StepCancelled Step = "cancelled"
+    StepOutOfArea Step = "out_of_area"
+)
+```
+
+`type Step string` declares a **named type** over `string`. It gets all of
+`string`'s operations but is distinct to the type checker, so a `string`
+variable cannot be passed where a `Step` is wanted. (Be honest about the limit:
+Go converts untyped constants implicitly, so `s.post("endeed", …)` still
+compiles. The real protection is that you write `telegram.StepEnded`, and a
+misspelled identifier is always a compile error.)
+
+The values are `"out_of_area"`, not `"🚫 Out of area"`, because they become a map
+key, part of an idempotency key, and a field in structured logs. Display text is
+`FormatOutOfArea`'s job. Keeping identity and presentation apart means you can
+redesign every message without touching any dedupe logic.
+
+Six steps, six formatters, and note that **`StepCancelled` has two call sites** —
+one in the start wait, one in `wait()`. Key on the step rather than the call site
+and those become the same event, which is right: a TFR is cancelled once,
+whether that happened before or after it went active.
+
+### One post method
+
+Six post sites, all the same nine lines, with two things varying:
+
+```go
+endedInput := activities.PostMessageInput{
+    Text:    telegram.FormatEnded(tfr),      // varies
+    ReplyTo: s.rootMessageID,                // 0 at announce, root elsewhere
+}
+endedFuture := workflow.ExecuteActivity(s.actx, "PostMessage", endedInput)
+var endedOut activities.PostMessageOutput
+err = endedFuture.Get(ctx, &endedOut)
+if err != nil {
+    return err
+}
+```
+
+Collapse them, so that there is one place to add memory:
+
+```go
+// post sends one lifecycle message and returns its Telegram message id.
+//
+// Every follow-up threads under the announcement, and rootMessageID is zero
+// until the announcement itself completes — so passing it unconditionally
+// gives an unthreaded post for the announcement and a threaded one for
+// everything after, with no decision at the call site.
+func (s *lifecycleState) post(step telegram.Step, text string) (int64, error) {
+    in := activities.PostMessageInput{
+        Text:    text,
+        ReplyTo: s.rootMessageID,
     }
-    // ... ExecuteActivity ...
-    s.postedSteps[string(step)] = out.MessageID
+
+    future := workflow.ExecuteActivity(s.actx, "PostMessage", in)
+
+    var out activities.PostMessageOutput
+    if err := future.Get(s.ctx, &out); err != nil {
+        return 0, fmt.Errorf("post %s: %w", step, err)
+    }
+
     return out.MessageID, nil
 }
 ```
 
-This map is rebuilt correctly on replay, because the activity results that
-populated it are in history. It is the real guarantee.
+Three decisions worth naming:
 
-**Best-effort, in the activity:** an in-process map from an idempotency key to a
-message id, which absorbs retries within one worker's lifetime. `telegram.Client`
-already has this — pass it `IdempotencyKey: workflowID + ":" + step`.
+**`replyTo` is not a parameter.** It reads `s.rootMessageID`, which is `0` until
+the announcement assigns it — and `ReplyTo: 0` is how `PostMessageInput`
+expresses "not a reply". The zero value happens to mean the right thing, so the
+announcement needs no special case. A parameter that five of six sites fill with
+the same expression is five chances to fill it wrong.
 
-Use the **workflow id**, not the run id. Part 11 explains why.
+**It returns `(int64, error)`.** The caller wants one number, not a struct to
+reach into.
 
-Be honest about the gap: if the worker dies after Telegram accepted the message
-but before the result reached the workflow, you get a duplicate. Closing that
-needs an external store. For a notification feed it is not worth it — but know
-that it is there rather than believing you solved it.
+**The error carries the step.** `%w` keeps the original reachable by
+`errors.Is`, while the message gains the one fact the raw error lacks:
+`post ended: …` tells you where in the lifecycle you were.
+
+Do this as its own commit, with no behaviour change. All of Part 5 and 6's tests
+should pass untouched — that is how you know the refactor was neutral.
+
+### Defence B: a durable map
+
+A field:
+
+```go
+    // postedSteps maps a post key to the Telegram message id that key produced.
+    //
+    // This is the durable half. It is ordinary Go memory, but every entry was
+    // written from an activity result recorded in workflow history — so a
+    // replay walks the same path and rebuilds the identical map.
+    postedSteps map[string]int64
+```
+
+Its initialisation, in the constructor:
+
+```go
+    postedSteps: make(map[string]int64),
+```
+
+And a lookup plus a record in `post`:
+
+```go
+    key := s.postKey(step)
+
+    if id, ok := s.postedSteps[key]; ok {
+        s.log.Debug("step already posted; skipping",
+            "notam_id", s.notamID, "key", key, "message_id", id)
+        return id, nil
+    }
+
+    // ... ExecuteActivity, Get ...
+
+    // Record only after the activity has definitely succeeded. Recording
+    // before would suppress a retry of a post that never landed.
+    s.postedSteps[key] = out.MessageID
+```
+
+Note the two-value lookup. The one-value form returns `0` for a missing key, and
+`0` also looks like a message id, so you could not tell "never posted" from
+"posted as message 0".
+
+> **`make` is not optional, and forgetting it fails nastily.** Go's nil map is
+> asymmetric:
+>
+> ```go
+> var m map[string]int64
+> id, ok := m["ended"]      // fine — returns 0, false
+> m["ended"] = 1003         // panic: assignment to entry in nil map
+> ```
+>
+> A read is handed the value of `m`, checks for nil, and truthfully answers
+> "not found". A write is handed the same nil pointer and would have to allocate
+> a table and store its address back into your variable — but it has the
+> pointer, not the variable's address, so it cannot. It panics rather than
+> silently losing data.
+>
+> Without `make`, every lookup would report a miss and the first *write* would
+> blow up — after Telegram already had the message. In a workflow that panic is
+> a task failure, which Temporal retries, so you would announce again and again.
+>
+> Compare a nil slice, where `s = append(s, x)` works: `append` can allocate
+> because **you** assign the result. `m[k] = v` is a statement with no result,
+> so there is nothing to assign.
+
+**Why replay rebuilds it correctly.** This is the part worth being precise
+about, because "a map in memory" sounds like exactly what cannot survive a
+restart.
+
+A worker that has never seen this workflow runs `TFRLifecycleWorkflow` from the
+first line. `postedSteps` starts empty. Then execution walks forward:
+
+```
+replay reaches  s.post(StepNew, ...)
+  → postedSteps["new"] empty, so it calls ExecuteActivity
+  → ExecuteActivity does NOT run the activity; it finds
+    ActivityTaskCompleted in history and returns {MessageID: 1001}
+  → postedSteps["new"] = 1001
+replay reaches  s.post(StepActive, ...)
+  → same, from history → postedSteps["active"] = 1002
+replay catches up to the present
+  → the map now holds everything that was ever posted
+```
+
+The map is reconstructed because **every input that built it is in history**.
+No Telegram call is repeated; the ids come from recorded results. Which is why
+determinism matters here: a key built from `time.Now()` or a random number would
+differ on replay, find no entries, and re-post everything.
+
+### Defence A: the idempotency key
+
+`telegram.Client` already has the receiving end — it checks
+`alreadySent(req.IdempotencyKey)` before sending and records the id after. It
+has been receiving `""` all along, and an empty key is defined as "do not
+dedupe", so nothing was quietly collapsing.
+
+Four small edits to plumb it.
+
+**1. The activity input gains a field.**
+
+```go
+type PostMessageInput struct {
+    Text    string `json:"text"`
+    ReplyTo int64  `json:"reply_to"`
+
+    // IdempotencyKey identifies this message globally. It must be stable
+    // across retries of the same logical message and distinct for every
+    // different message, including other TFRs' — the client is shared.
+    IdempotencyKey string `json:"idempotency_key"`
+}
+```
+
+The `json:` tag matters because this struct crosses a **version boundary**: a
+payload written into history by one build may be deserialised by a worker
+running a newer one. The tag pins the wire name independently of the Go name, so
+a later field rename cannot silently start producing zero values. (And the field
+must stay exported — lowercase means unexported, and `encoding/json` cannot see
+unexported fields at all, so it would serialise to `{}` with no error.)
+
+**2. The activity passes it through** to `telegram.SendRequest`.
+
+**3. The workflow learns its own id.**
+
+```go
+    workflowID: workflow.GetInfo(ctx).WorkflowExecution.ID,
+```
+
+`GetInfo` is replay-safe: everything it returns was recorded in
+`WorkflowExecutionStarted`, so it answers identically on every replay. Compare
+what is not safe, and why:
+
+| in workflow code | safe? | because |
+|---|---|---|
+| `workflow.GetInfo(ctx)` | yes | read from history |
+| `workflow.Now(ctx)` | yes | the recorded time of the current task |
+| `time.Now()` | **no** | the real clock |
+| `os.Getenv(...)` | **no** | the worker's environment, which you can redeploy |
+| `rand.Int()` | **no** | different every time |
+
+**4. `post` sets the key.**
+
+```go
+    in := activities.PostMessageInput{
+        Text:    text,
+        ReplyTo: s.rootMessageID,
+
+        // Scoped by workflow id, because the client's dedupe map is shared by
+        // every lifecycle workflow in this worker.
+        IdempotencyKey: s.workflowID + ":" + key,
+    }
+```
+
+**Why the workflow id has to be in there.** `telegram.NewClient` is called
+**once**, at worker startup. One `*Client`, one `sent` map, shared by every
+lifecycle workflow in the process:
+
+```
+   workflow for 6/5408  ─┐
+   workflow for 6/9999  ─┼─> acts.PostMessage ──> one telegram.Client
+   workflow for 6/1234  ─┘                          └─ one sent map
+```
+
+With a bare `"ended"`:
+
+```
+6/5408 ends → sent["ended"] absent → POST → 1003, recorded
+6/9999 ends → sent["ended"] = 1003 → returns 1003, POSTS NOTHING
+```
+
+The second TFR's ending never goes out. `post` returned an id and no error, the
+workflow completed happily, and the log says `skipping duplicate send` — which
+reads like correct behaviour. You would get the first fire's "TFR ended" message
+and never another one for the life of the process.
+
+**Why the workflow id and not the run id.** Temporal gives you both:
+
+| | chosen by | changes when |
+|---|---|---|
+| workflow id | you — Part 8 derives it from the NOTAM id | never, for a given TFR |
+| run id | Temporal | every new run: `ContinueAsNew`, a retry, a reset |
+
+With one run per TFR, a run id works — it is unique and stable across replays of
+that run. It stops working the moment there is more than one run, which Part 11's
+`ContinueAsNew` guarantees. Then Defence A's keys go stale at every continuation
+boundary, exactly when Defence B is getting complicated, and the two layers fail
+together instead of independently.
+
+Semantically: an idempotency key should name **the thing**, not **the attempt at
+tracking the thing**. "Have we told the channel this TFR ended?" is a question
+about the TFR.
+
+### Naming a repeatable step
+
+Five of the six steps happen at most once per TFR. `StepUpdated` does not — the
+FAA may amend a TFR any number of times, and every amendment is a real event
+subscribers need.
+
+Key it on `"updated"` alone and the second amendment is **silently swallowed by
+both defences**: `postedSteps["updated"]` already holds an id, so `post` returns
+early and never calls the activity. You see the first amendment and nothing
+after, and the log says "skipping duplicate send".
+
+So a repeatable step needs a **discriminator**. The tempting choice is the
+fingerprint — it is already in the snapshot, already how you detect change, and
+deterministic. It is also wrong:
+
+```
+t=5d   end → Oct 24    fingerprint B   → postedSteps["updated:B"] = 1002
+t=7d   end → Oct 20    fingerprint A   → postedSteps["updated:A"] = 1003
+t=9d   end → Oct 24    fingerprint B   → key found → posts nothing
+```
+
+A fingerprint is a **content hash**, so it repeats whenever content repeats —
+and amendments that revert and re-apply are completely ordinary. A fire's
+containment estimate moves back and forth; an event's end time slips and is
+restored. Subscribers last heard "ends Oct 20" while the TFR now ends Oct 24,
+which for a wildfire is the dangerous direction to be wrong in.
+
+What identifies an amendment is **its position in the sequence**:
+
+```go
+    // amendments counts the sync signals that carried a genuine change.
+    amendments int
+```
+
+```go
+func (s *lifecycleState) postKey(step telegram.Step) string {
+    if step == telegram.StepUpdated {
+        return fmt.Sprintf("%s:%d", step, s.amendments)
+    }
+    return string(step)
+}
+```
+
+incremented in `wait`'s sync branch, after the guard, before the post:
+
+```go
+    changes := incoming.TFR.Changes(s.snapshot.TFR)
+
+    s.snapshot = incoming
+    s.amendments++
+```
+
+A counter and a content hash are equally deterministic — replay re-receives the
+same signals in the same order, so the counter lands on the same value. The
+counter just never collides.
+
+The fingerprint keeps its real job: the guard at the top of the sync branch,
+asking "is this actually different from what I hold?" Detecting a change and
+naming the announcement of a change are different jobs.
+
+> Three bugs found while building this, all the same shape — a key not specific
+> enough, failing silently as a message that never appeared:
+>
+> | key too coarse | what gets swallowed |
+> |---|---|
+> | `"updated"` | every amendment after the first |
+> | `"ended"`, unscoped | every TFR's ending after the first |
+> | `"updated:<fingerprint>"` | an amendment that reverts to an earlier state |
+>
+> The rule: **a key must be exactly as specific as the thing it names.** Coarser
+> loses real events. Finer — a timestamp, a random id, anything from outside
+> workflow state — loses the deduplication you wanted.
 
 ### Threading
 
-Store the first message's id as the thread root and reply to it:
+The announcement's id is the thread root, and it lives in workflow state, so it
+survives worker restarts:
 
 ```go
-rootID, _ := s.post(telegram.StepNew, text, 0)
-// every follow-up:
-s.post(telegram.StepActive, activeText, rootID)
+newID, err := s.post(telegram.StepNew, telegram.FormatNew(s.snapshot.TFR, now))
+if err != nil {
+    return err
+}
+s.rootMessageID = newID
 ```
 
-`rootID` lives in workflow state, so it survives worker restarts. And because
-`telegram.Client` falls back to an unthreaded post when the root has been
-deleted, a deleted root costs you the thread, not the notification.
+`post` reads that field but never writes it; the announce site assigns it.
+Because `telegram.Client` falls back to an unthreaded post when the root has
+been deleted, a deleted root costs you the thread, not the notification.
+
+### The gap neither defence closes
+
+Worker dies *after* Telegram's acceptance but *before*
+`RespondActivityTaskCompleted` lands:
+
+- Defence A's map died with the process.
+- Defence B never learned the attempt happened.
+
+You get a duplicate. Closing it needs a store outside both — Redis, Postgres,
+something that survives the worker and is visible to the next one. For a
+notification feed, two "TFR ended" messages is a cosmetic annoyance, and the
+position here is to **know the hole is there rather than believe it is plugged.**
+
+### Check your work
+
+Pieces 3 and 4 are exercised by every existing test, indirectly. The two new
+behaviours are not tested by anything you already have — nothing yet reaches the
+same step twice or looks at a key.
+
+| Scenario | Expected |
+|---|---|
+| three amendments, the **first and third identical** | three "TFR updated" messages |
+| any post | `IdempotencyKey` is `<workflowID>:<step>`, non-empty |
+
+The first is the one that matters, because it fails if the discriminator is
+wrong. `recorder` already keeps the whole `PostMessageInput`, so the keys are
+visible with `-v`:
+
+```go
+for i, p := range rec.posted {
+    t.Logf("message %d (reply_to %d, key %q):\n%s",
+        i+1, p.ReplyTo, p.IdempotencyKey, p.Text)
+}
+```
+
+Two things to build the reverted case:
+
+```go
+// A FRESH copy per amendment. Handing the workflow the same pointer it already
+// holds would make Changes() diff a TFR against itself.
+withRadius := func(nm float64) *faa.TFR {
+    amended := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+    amended.Areas[0].Shapes[0].RadiusNM = nm
+    return amended
+}
+
+grown, shrunk, grownAgain := withRadius(12), withRadius(5), withRadius(12)
+```
+
+And **assert the premise**, before the workflow runs:
+
+```go
+if grown.Fingerprint() != grownAgain.Fingerprint() {
+    t.Fatal("amendments 1 and 3 must have identical fingerprints for this " +
+        "test to exercise the collision")
+}
+```
+
+Without that, a future change to `Fingerprint()` could make two identical TFRs
+hash differently — and then this test would **pass while proving nothing**. The
+scenario would no longer reach the bug, the suite would stay green, and the next
+person to touch `postKey` would trust coverage that had quietly evaporated. A
+test that cannot fail is worse than no test, because it looks like one.
+
+> Finally, break it on purpose. Put the fingerprint back in `postKey`, re-run,
+> and watch the new test fail with two updates instead of three. A guard you
+> have never seen fail is a guard you do not know works.
 
 ---
 
