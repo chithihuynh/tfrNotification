@@ -5,6 +5,52 @@ Tick with an `x` as you go.
 
 ---
 
+## Concepts to revisit
+
+Not code to change — things to come back to and check you can explain without
+looking them up.
+
+- [ ] **Idempotency, end to end** — Part 7
+
+  Work through the whole path once more when the service is finished. The test
+  is whether you can answer these without re-reading:
+
+  1. Why is an activity **at-least-once** rather than exactly-once? Name the two
+     network legs and say what is true of the world after each one fails.
+     ([`internal/telegram/client.go:294`](internal/telegram/client.go#L294) is leg 1;
+     `RespondActivityTaskCompleted` is leg 2.)
+  2. There are **two defences**. For each: where does it live, what does it
+     stop, and does it survive a worker restart?
+     ([`postedSteps`](internal/workflows/lifecycle.go#L67) and
+     [`client.sent`](internal/telegram/client.go#L75))
+  3. Why can the durable map in workflow state **not** stop a Temporal retry?
+     (Hint: how many `ActivityTaskScheduled` events does one `ExecuteActivity`
+     produce, no matter how many attempts it takes?)
+  4. Why does replay rebuild `postedSteps` correctly even though it is ordinary
+     Go memory? What would break it?
+  5. Why is the key **workflow id** and not **run id**? Which Part 11 operation
+     makes the difference, and what else creates a new run?
+  6. Why does `StepUpdated` need a qualifier when the other five steps do not —
+     and why a **counter** rather than the content fingerprint?
+     ([`postKey`](internal/workflows/lifecycle.go#L286))
+  7. Why can a message id never appear in an idempotency key?
+  8. Name the **gap neither defence closes**, and say why it was left open.
+
+  The two bugs found while building this both had the same shape — a key that
+  was not specific enough, failing silently as a message that never appeared:
+
+  | key too coarse | what gets swallowed |
+  |---|---|
+  | `"updated"` | every amendment after the first |
+  | `"ended"` (no workflow id) | every TFR's ending after the first |
+  | `"updated:<fingerprint>"` | an amendment that reverts to an earlier state |
+
+  Worth being able to state the general rule: a key must be exactly as specific
+  as the thing it names. Coarser loses real events; finer (a timestamp, a random
+  id, anything from outside workflow state) loses the deduplication itself.
+
+---
+
 ## Worth thinking about
 
 - [ ] **WAIT 1 ignores amendments** — `internal/workflows/lifecycle.go`

@@ -3198,6 +3198,31 @@ func LifecycleWorkflowID(notamID string) string {
 }
 ```
 
+`faa.NormalizedID` already exists — [`internal/faa/model.go:29`](internal/faa/model.go#L29). It
+replaces the slash with an underscore, and it is the same function that builds
+the FAA detail URLs, so one TFR has one spelling everywhere.
+
+> **This is the id Part 7 was scoping idempotency keys with.**
+>
+> Part 7 put `workflow.GetInfo(ctx).WorkflowExecution.ID` into `lifecycleState`
+> and built keys as `workflowID + ":" + postKey`. This function is where that
+> string comes from — the poller chooses it when it calls
+> `SignalWithStartWorkflow`, Temporal records it in `WorkflowExecutionStarted`,
+> and `GetInfo` reads it back out. So for NOTAM 6/5408 the keys are:
+>
+> ```
+> tfr-6_5408:new
+> tfr-6_5408:ended
+> tfr-6_5408:updated:a3f91c4e2b…
+> ```
+>
+> Which closes the loop on why the **workflow** id and not the run id. The run
+> id is generated fresh by Temporal for every execution, including the ones
+> `ContinueAsNew` creates in Part 11. The workflow id is chosen *here*, by you,
+> from the NOTAM id — so it is the same string for as long as that TFR exists,
+> across any number of runs, restarts and redeploys. The idempotency key needs
+> to name the TFR, and this is the only identifier that does.
+
 Then use `SignalWithStartWorkflow`, which starts the workflow if no run with
 that id is open, and delivers the signal either way — atomically:
 

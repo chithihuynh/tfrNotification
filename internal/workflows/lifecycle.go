@@ -43,6 +43,12 @@ type lifecycleState struct {
 
 	notamID string
 
+	// workflowID is this execution's Temporal workflow id. It scopes
+	// idempotency keys, because the Telegram client's dedupe map is shared by
+	// every lifecycle workflow running in the worker — an unscoped key such as
+	// "ended" would collide across TFRs.
+	workflowID string
+
 	// snapshot is the CURRENT view of the TFR. Replaced whenever a sync signal
 	// brings an amendment - which is exactly why in.Snapshot is not enough.
 	snapshot activities.TFRSnapshot
@@ -59,6 +65,12 @@ type lifecycleState struct {
 	// rebuilds the identical map. A step that was posted in a previous worker's
 	// lifetime is still known to be posted after a restart.
 	postedSteps map[string]int64
+
+	// amendments counts the sync signals that carried a genuine change. It
+	// qualifies StepUpdates's post key so that each amendment is a distinct
+	// message - including one that reverts the TFR to a state it held before,
+	// which a contect hash could not distinguish from the earlier message.
+	amendments int
 
 	// The signal mailboxes, fetched once at startup.
 	removedCh workflow.ReceiveChannel
@@ -87,6 +99,7 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 		}),
 		log:         workflow.GetLogger(ctx),
 		notamID:     in.NotamID,
+		workflowID:  workflow.GetInfo(ctx).WorkflowExecution.RunID,
 		snapshot:    in.Snapshot,
 		postedSteps: make(map[string]int64),
 		removedCh:   workflow.GetSignalChannel(ctx, SignalRemoved),
@@ -250,6 +263,11 @@ func (s *lifecycleState) post(step telegram.Step, text string) (int64, error) {
 	in := activities.PostMessageInput{
 		Text:    text,
 		ReplyTo: s.rootMessageID,
+
+		// Scoped by workflow id, because the client's dedupe map is shared by
+		// every lifecycle workflow in this worker. A bare "ended" would make
+		// one TFR's ending suppress every other TFR's.
+		IdempotencyKey: s.workflowID + ":" + key,
 	}
 
 	future := workflow.ExecuteActivity(s.actx, "PostMessage", in)
@@ -271,14 +289,18 @@ func (s *lifecycleState) post(step telegram.Step, text string) (int64, error) {
 //
 // Most steps occur at most once per TFR, so the step name alone identifies
 // them. StepUpdated is the exception: the FAA may amend a TFR repeatedly and
-// every amendment deserves its own message, so it is qualified by the
-// fingerprint of the amendment being announced.
+// every amendment deserves its own message, so it is qualified by how many
+// amendments have been seen.
 //
-// Callers must therefore replace s.snapshot BEFORE posting an update, which
-// the sync branch of wait() already does.
+// A count rather than the content fingerprint, because an amendment that
+// reverts the TFR to an earlier state would reuse that state's key and the
+// message would be silently dropped.
+//
+// Callers must therefore increment s.amendments BEFORE posting an update, or
+// two consecutive amendments share a key and the second is dropped.
 func (s *lifecycleState) postKey(step telegram.Step) string {
 	if step == telegram.StepUpdated {
-		return string(step) + ":" + s.snapshot.FingerPrint
+		return fmt.Sprintf("%s:%d", step, s.amendments)
 	}
 	return string(step)
 }
@@ -376,6 +398,7 @@ func (s *lifecycleState) wait(deadline time.Time) (waitResult, error) {
 		changes := incoming.TFR.Changes(s.snapshot.TFR)
 
 		s.snapshot = incoming
+		s.amendments++
 
 		updatedID, err := s.post(telegram.StepUpdated,
 			telegram.FormatUpdated(s.snapshot.TFR, changes))

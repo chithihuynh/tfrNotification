@@ -59,9 +59,10 @@ func FormatMT(t time.Time) string {
 //
 // StepUpdated is the exception: the FAA may amend a TFR any number of times,
 // and every amendment deserves its own message. It must therefore be qualified
-// by something that distinguishes one amendment from the next. The snapshot's
-// fingerprint serves, because it is derived from the TFR's content and is
-// recorded in workflow history, so a replay rebuilds the same key.
+// by something that distinguishes one amendment from the next. A count of
+// amendments so far serves; the TFR's content fingerprint does not, because an
+// amendment that reverts the TFR to a state it held earlier would reuse an
+// earlier key and the message would be dropped.
 type Step string
 
 const (
