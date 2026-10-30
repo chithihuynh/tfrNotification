@@ -22,6 +22,12 @@ type Activities struct {
 	// lifecycle workflows. An activity is ordinary Go code, so it may call the
 	// server directly — workflow code may not.
 	Temporal client.Client
+
+	// TaskQueue is where started lifecycle workflows are scheduled, and
+	// Namespace scopes the workflow list query. Narrow fields rather than the
+	// whole config, so a test can construct Activities with just these.
+	TaskQueue string
+	Namespace string
 }
 
 type PostMessageInput struct {

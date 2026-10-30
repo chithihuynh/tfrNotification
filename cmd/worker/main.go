@@ -82,10 +82,12 @@ func run() error {
 	defer c.Close()
 
 	acts := &activities.Activities{
-		Telegram: poster,
-		FAA:      faaClient,
-		Filter:   f,
-		Temporal: c,
+		Telegram:  poster,
+		FAA:       faaClient,
+		Filter:    f,
+		Temporal:  c,
+		TaskQueue: cfg.TemporalTaskQueue,
+		Namespace: cfg.TemporalNamespace,
 	}
 
 	// --- register and run -------------------------------------------------
