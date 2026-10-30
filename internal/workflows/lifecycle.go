@@ -11,17 +11,6 @@ import (
 	"github.com/chithihuynh/tfrNotification/internal/telegram"
 )
 
-type LifecycleInput struct {
-	NotamID  string                 `json:"notam_id"`
-	Snapshot activities.TFRSnapshot `json:"snapshot"`
-}
-
-// RemovalInfo is the payload. Like an activity input it is serialised to JSON,
-// so it needs tags
-type RemovalInfo struct {
-	Reason string `json:"reason"`
-}
-
 // lifecycleState is everything one lifecycle workflow needs to remember while
 // it runs. It exits so wait() can reach the snapshot, the channels and the
 // thread root without taking them all as parameters.
@@ -82,7 +71,7 @@ const (
 	waitDone
 )
 
-func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
+func TFRLifecycleWorkflow(ctx workflow.Context, in activities.LifecycleInput) error {
 	s := &lifecycleState{
 		ctx: ctx,
 		actx: workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
@@ -99,7 +88,7 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 
 	// Whichever wait receives the sigal decodes into this. Declared up here
 	// because start wait need it.
-	var removed RemovalInfo
+	var removed activities.RemovalInfo
 
 	// --- 1. Announce -------------------------------------------------------
 	now := workflow.Now(ctx).UTC()
@@ -316,7 +305,7 @@ func (s *lifecycleState) wait(deadline time.Time) (waitResult, error) {
 	var timerFired bool
 	var gotRemoved bool
 	var gotSync bool
-	var removed RemovalInfo
+	var removed activities.RemovalInfo
 	var incoming activities.TFRSnapshot
 
 	// --- branch 1: the deadline, if there is one -------------------------

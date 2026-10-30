@@ -162,7 +162,7 @@ func TestLifecycleRemovedBeforeStart(t *testing.T) {
 
 	// Two days in — still three days before kickoff — the FAA drops it.
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(activities.SignalRemoved, RemovalInfo{
+		env.SignalWorkflow(activities.SignalRemoved, activities.RemovalInfo{
 			Reason: "no longer present in the FAA TFR list",
 		})
 	}, 2*24*time.Hour)
@@ -228,7 +228,7 @@ func TestLifecyclePermanentTFRWaitsForRemoval(t *testing.T) {
 
 	// Three weeks in, the fire is out and the NOTAM is withdrawn.
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(activities.SignalRemoved, RemovalInfo{Reason: "fire contained"})
+		env.SignalWorkflow(activities.SignalRemoved, activities.RemovalInfo{Reason: "fire contained"})
 	}, 21*24*time.Hour)
 
 	env.ExecuteWorkflow(TFRLifecycleWorkflow, lifecycleInput(tfr))
@@ -346,7 +346,7 @@ func TestLifecycleRemovedAfterStart(t *testing.T) {
 	// Signal removal at some part AFTER the start but BEFORE the end of the
 	// 6h30m expiry time. Let's say 2 and half hours later
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(activities.SignalRemoved, RemovalInfo{
+		env.SignalWorkflow(activities.SignalRemoved, activities.RemovalInfo{
 			Reason: "TFR was cancelled (no longer present in FAA TFR list)",
 		})
 	}, tfr.Start.Sub(startClock)+2*time.Hour+30*time.Minute) // 2.5 hours after start of TFR
@@ -520,7 +520,7 @@ func TestWaitSyncChangedFingerprint(t *testing.T) {
 	// Three weeks in: the fire is contained and the NOTAM is withdrawn
 	threeWeeksIntoWorkflow := 21 * 24 * time.Hour
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(activities.SignalRemoved, RemovalInfo{Reason: "fire contained"})
+		env.SignalWorkflow(activities.SignalRemoved, activities.RemovalInfo{Reason: "fire contained"})
 	}, threeWeeksIntoWorkflow)
 
 	// Run TFR
@@ -786,7 +786,7 @@ func TestWaitSyncRevertedAmendment(t *testing.T) {
 
 	// No end time on this fixture, so a removal is the only way out.
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(activities.SignalRemoved, RemovalInfo{Reason: "fire contained"})
+		env.SignalWorkflow(activities.SignalRemoved, activities.RemovalInfo{Reason: "fire contained"})
 	}, withdrawnAt)
 
 	env.ExecuteWorkflow(TFRLifecycleWorkflow, lifecycleInput(tfr))
@@ -833,8 +833,8 @@ func TestWaitSyncRevertedAmendment(t *testing.T) {
 // --- helpers ---------------------------------------------------------------
 
 // lifecycleInput builds the workflow input for a parsed fixture.
-func lifecycleInput(tfr *faa.TFR) LifecycleInput {
-	return LifecycleInput{
+func lifecycleInput(tfr *faa.TFR) activities.LifecycleInput {
+	return activities.LifecycleInput{
 		NotamID: tfr.NotamID,
 		Snapshot: activities.TFRSnapshot{
 			TFR:         tfr,
