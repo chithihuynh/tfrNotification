@@ -16,15 +16,6 @@ type LifecycleInput struct {
 	Snapshot activities.TFRSnapshot `json:"snapshot"`
 }
 
-// SignalRemoved is sent when the NOTAM has dropped out of the FAA list, meaning
-// it was cancelled or has already ended. Signal names are wire format, exactly
-// like activity names.
-const SignalRemoved = "tfr-removed"
-
-// SignalSync carries the latest known state of the TFR. Sent on every poll, so
-// most arrivals are identical to what we already hold.
-const SignalSync = "tfr-sync"
-
 // RemovalInfo is the payload. Like an activity input it is serialised to JSON,
 // so it needs tags
 type RemovalInfo struct {
@@ -102,8 +93,8 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in LifecycleInput) error {
 		workflowID:  workflow.GetInfo(ctx).WorkflowExecution.RunID,
 		snapshot:    in.Snapshot,
 		postedSteps: make(map[string]int64),
-		removedCh:   workflow.GetSignalChannel(ctx, SignalRemoved),
-		syncCh:      workflow.GetSignalChannel(ctx, SignalSync),
+		removedCh:   workflow.GetSignalChannel(ctx, activities.SignalRemoved),
+		syncCh:      workflow.GetSignalChannel(ctx, activities.SignalSync),
 	}
 
 	// Whichever wait receives the sigal decodes into this. Declared up here

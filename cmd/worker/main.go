@@ -22,15 +22,6 @@ import (
 	"github.com/chithihuynh/tfrNotification/internal/workflows"
 )
 
-// Activity and workflow names. These strings are written into workflow
-// history, so they are wire format: changing one orphans every running
-// execution that referenced the old value.
-const (
-	LifecycleWorkflowType = "TFRLifecycleWorkflow"
-	PostMessageName       = "PostMessage"
-	FetchAndFilterName    = "FetchAndFilterTFRs"
-)
-
 // main does nothing but report failure. The real work is in run(), because
 // os.Exit skips deferred calls — including the c.Close() below.
 func main() {
@@ -94,18 +85,19 @@ func run() error {
 		Telegram: poster,
 		FAA:      faaClient,
 		Filter:   f,
+		Temporal: c,
 	}
 
 	// --- register and run -------------------------------------------------
 	w := worker.New(c, cfg.TemporalTaskQueue, worker.Options{})
 
 	w.RegisterWorkflowWithOptions(workflows.TFRLifecycleWorkflow,
-		workflow.RegisterOptions{Name: LifecycleWorkflowType})
+		workflow.RegisterOptions{Name: activities.LifecycleWorkflowType})
 
 	w.RegisterActivityWithOptions(acts.PostMessage,
-		activity.RegisterOptions{Name: PostMessageName})
+		activity.RegisterOptions{Name: activities.PostMessageName})
 	w.RegisterActivityWithOptions(acts.FetchAndFilterTFRs,
-		activity.RegisterOptions{Name: FetchAndFilterName})
+		activity.RegisterOptions{Name: activities.FetchAndFilterName})
 
 	log.Info("worker starting",
 		"task_queue", cfg.TemporalTaskQueue,

@@ -7,6 +7,7 @@ import (
 	"github.com/chithihuynh/tfrNotification/internal/faa"
 	"github.com/chithihuynh/tfrNotification/internal/filter"
 	"github.com/chithihuynh/tfrNotification/internal/telegram"
+	"go.temporal.io/sdk/client"
 )
 
 // Activites carries the dependencies every activity method needs. Making
@@ -16,6 +17,11 @@ type Activities struct {
 	Telegram telegram.Poster
 	FAA      *faa.Client
 	Filter   *filter.Filter
+
+	// Temporal is used by the poller's activities to start and signal
+	// lifecycle workflows. An activity is ordinary Go code, so it may call the
+	// server directly — workflow code may not.
+	Temporal client.Client
 }
 
 type PostMessageInput struct {
