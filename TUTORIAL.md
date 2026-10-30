@@ -3670,9 +3670,38 @@ if !workflowIsRunning(id) {
 }
 ```
 
-Two polls overlapping, or a poll retrying, and you start two workflows for one
-TFR. You could catch `WorkflowExecutionAlreadyStarted`, but there is something
-better.
+Two separate round trips, and between them the thing you checked can change —
+time-of-check to time-of-use. A poll retrying is enough to get there: ensuring a
+lifecycle is an activity, activities are at-least-once, so the whole block can
+run twice.
+
+Temporal will not actually let you start two workflows with one id while one is
+running; that is a server-side guarantee. So the damage is not duplicate
+workflows. It is this:
+
+- You own a **failure path that has to be read as success**. Treat
+  `WorkflowExecutionAlreadyStarted` as an error and the activity fails, retries,
+  fails identically, and reports a problem with a TFR that is being tracked
+  correctly.
+- The check is **unreliable anyway** if it reads visibility, which is eventually
+  consistent. It can answer "not running" about a workflow that certainly is.
+- Worst, the **`else` branch has a job and nowhere to put it.** A running
+  workflow still needs the current snapshot, or Part 6's sync never fires:
+
+  ```go
+  // DON'T
+  if !workflowIsRunning(id) {
+      startWorkflow(id, snapshot)                 // snapshot as input
+  } else {
+      signalWorkflow(id, SignalSync, snapshot)    // snapshot as signal
+  }
+  ```
+
+  Two code paths that must agree, and the race sits exactly on the boundary.
+  Each path's failure is the other path's success condition.
+
+The problem is not duplication. It is **branching on state you cannot reliably
+observe, with different code on each side.** There is something better.
 
 **Workflow ids are unique across running executions.** That is a server-side
 guarantee, not something you enforce. Derive the id from the NOTAM id:

@@ -49,6 +49,54 @@ looking them up.
   as the thing it names. Coarser loses real events; finer (a timestamp, a random
   id, anything from outside workflow state) loses the deduplication itself.
 
+- [ ] **The redundant sync signal** — Part 8
+
+  Half-understood. Come back once the poller actually exists and you can watch
+  it happen, rather than reasoning about it from the call signature.
+
+  `SignalWithStartWorkflow` always delivers its signal — there is no "only if
+  you started it" mode. So a workflow it starts receives a sync carrying the
+  same snapshot it was just handed as input:
+
+  ```go
+  SignalWithStartWorkflow(ctx, "tfr-6_5408",
+      SignalSync, snap,                 // delivered either way
+      opts, LifecycleWorkflowType,
+      LifecycleInput{Snapshot: snap},   // only used if it starts one
+  )
+  ```
+
+  And it is not only at startup. Every poll signals every matching TFR, so
+  roughly `12 TFRs × every 5 min × forever` syncs carry nothing new, against a
+  handful of real amendments in a TFR's whole life.
+
+  **What to do when you get there:**
+
+  1. Run the worker with `DRY_RUN=true` and watch one TFR's log from the first
+     poll. Find the startup sync and the `"sync carries no change"` line that
+     swallows it.
+  2. `temporal workflow show --workflow-id tfr-<id>` and count the
+     `WorkflowExecutionSignaled` events against the `ActivityTaskScheduled`
+     ones. That ratio is the cost.
+  3. Comment out the fingerprint guard in `wait()` and watch "✏️ TFR updated"
+     arrive every five minutes. Then put it back. Same break-it-on-purpose move
+     as the reverted-amendment test.
+
+  **The questions to be able to answer:**
+
+  - Why can the poller not just skip the signal when it knows it started the
+    workflow? (What does it actually know, and when?)
+    See [[the check-then-act race]] — the answer is the same shape.
+  - Which is fresher, `in.Snapshot` or the pending sync, if two polls land in
+    quick succession?
+  - What does `drainSyncs` buy over letting the guard handle each one in turn?
+  - Why is `TestWaitSyncIdenticalFingerprint` testing the most-travelled path
+    in the service rather than an edge case?
+
+  Related: [[idempotency-end-to-end]] above — both are about an operation that
+  may legitimately happen twice, and about the difference between detecting
+  sameness and naming an occurrence.
+
 ---
 
 ## Worth thinking about
