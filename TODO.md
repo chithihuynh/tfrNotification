@@ -109,8 +109,48 @@ looking them up.
 
 - [ ] **The redundant sync signal** — Part 8
 
-  Half-understood. Come back once the poller actually exists and you can watch
-  it happen, rather than reasoning about it from the call signature.
+  Half-understood. **Observed once, on 2026-11-03**, against the dev server in
+  `FILTER_MODE=state` with the live Pagosa Springs TFR 6/4198. The trace below
+  is what it looks like; come back and make sure you can narrate it.
+
+  ```
+  INFO   waiting for the TFR to end    duration 96h57m35s
+  DEBUG  NewTimer           TimerID 12 Duration 96h57m35s
+  DEBUG  RequestCancelTimer TimerID 12
+  DEBUG  sync carries no change        notam_id 6/4198
+  INFO   waiting for the TFR to end    duration 96h57m35s
+  DEBUG  NewTimer           TimerID 14 Duration 96h57m35s
+  ```
+
+  That is Part 6's loop turning over once, for nothing:
+
+  1. `wait()` armed timer **12** for the end time, four days out.
+  2. The startup sync arrived; the selector took the sync branch.
+  3. `cancelTimer()` released timer 12 — the `defer` in `wait()` doing its job.
+  4. The fingerprint matched, so `waitContinue`. Nothing posted.
+  5. The loop went round, `wait()` ran again, armed timer **14** —
+     *the same duration*.
+
+  **Two timers created and one cancelled, to end up exactly where it started.**
+  That is the whole price of a redundant sync: a few history events, no
+  message. Cheap, and it happens on every poll for every tracked TFR.
+
+  It also shows why the wait had to become rebuildable. Had that sync carried a
+  real amendment, step 5 would have armed a timer for a *different* duration.
+  The machinery that looks wasteful here is the same machinery that makes an
+  amendment take effect.
+
+  One more thing the same run showed — the announcement came out **before** the
+  sync was read:
+
+  ```
+  INFO  announced TFR ... before_start false
+  DEBUG sync carries no change
+  ```
+
+  So `drainSyncs` would have changed nothing: the pending snapshot was identical
+  to the input. It is insurance for the slow-worker case, not something that
+  fires every time.
 
   `SignalWithStartWorkflow` always delivers its signal — there is no "only if
   you started it" mode. So a workflow it starts receives a sync carrying the
@@ -130,15 +170,22 @@ looking them up.
 
   **What to do when you get there:**
 
-  1. Run the worker with `DRY_RUN=true` and watch one TFR's log from the first
-     poll. Find the startup sync and the `"sync carries no change"` line that
-     swallows it.
+  Step 1 is done — that is the trace above. Two left.
+
+  1. ~~Run the worker with `DRY_RUN=true` and find the startup sync and the
+     `"sync carries no change"` line that swallows it.~~ Done 2026-11-03.
   2. `temporal workflow show --workflow-id tfr-<id>` and count the
      `WorkflowExecutionSignaled` events against the `ActivityTaskScheduled`
      ones. That ratio is the cost.
   3. Comment out the fingerprint guard in `wait()` and watch "✏️ TFR updated"
      arrive every five minutes. Then put it back. Same break-it-on-purpose move
      as the reverted-amendment test.
+
+  To reproduce the setup: `temporal server start-dev`, then
+  `FILTER_MODE=state DRY_RUN=true go run ./cmd/worker`, then
+  `temporal workflow start --task-queue tfr-notifier --type TFRPollerWorkflow
+  --workflow-id poll-manual-1`. Run it twice — the second poll is the one where
+  the lifecycle workflow already exists, so the sync has somewhere to land.
 
   **The questions to be able to answer:**
 
@@ -328,6 +375,11 @@ Not bugs to fix now — they are what the remaining parts are for.
 ---
 
 ## Done
+
+- [x] `workflowID` was holding `WorkflowExecution.RunID` instead of `.ID`, so
+      idempotency keys read `47bd5a37-…:new` rather than `tfr-6_4198:new`. Found
+      by eye in a live dry run, Part 8. Harmless with one run per TFR; would have
+      gone stale at every `ContinueAsNew` boundary in Part 11.
 
 - [x] Fix arc parsing — a `CWA` `<Avx>` carries only an arc centre, no vertex of
       its own. Found by live data, NOTAM 6/5408. Fixture and regression test

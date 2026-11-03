@@ -79,7 +79,7 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in activities.LifecycleInput) er
 		}),
 		log:         workflow.GetLogger(ctx),
 		notamID:     in.NotamID,
-		workflowID:  workflow.GetInfo(ctx).WorkflowExecution.RunID,
+		workflowID:  workflow.GetInfo(ctx).WorkflowExecution.ID,
 		snapshot:    in.Snapshot,
 		postedSteps: make(map[string]int64),
 		removedCh:   workflow.GetSignalChannel(ctx, activities.SignalRemoved),
