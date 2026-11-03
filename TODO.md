@@ -49,6 +49,64 @@ looking them up.
   as the thing it names. Coarser loses real events; finer (a timestamp, a random
   id, anything from outside workflow state) loses the deduplication itself.
 
+- [ ] **What the removal guards actually catch** — Part 8
+
+  Half-understood. The pieces are `filter.Apply`, `FetchAndFilterOutput`'s three
+  fields, and the `switch` at the top of `ReconcileRemovals`. Come back and work
+  out which bad inputs each one stops, and which get through.
+
+  **First, get the three quantities straight.** They are not the same set, and
+  the guards depend on how they nest:
+
+  | field | is | size on a real poll |
+  |---|---|---|
+  | `ListSize` | every entry the FAA returned, before any filtering | ~95 |
+  | `SeenIDs` | the NOTAM id of every entry, **matched or not** | ~95 |
+  | `Matches` | only the TFRs overlapping the region | ~0–12 |
+
+  `running lifecycle workflows ⊆ Matches ⊆ SeenIDs`, and `len(SeenIDs) ==
+  ListSize`. Every guard is a consequence of that nesting, so if the nesting
+  ever stops holding, the guards stop meaning anything.
+
+  **Then work out, for each bad input, which guard catches it:**
+
+  | what went wrong | caught by | ? |
+  |---|---|---|
+  | fetch errors for 2 min | the hard `return nil, err` in the poller | yes |
+  | FAA returns `[]` | `ListSize == 0` | yes |
+  | FAA returns 3 of 95, tracking 12 | `ListSize < len(running)` | yes |
+  | FAA returns 3 of 95, tracking 2 | nothing | **no** |
+  | your filter matches nothing | nothing is needed — `SeenIDs` is unfiltered | yes |
+  | `SeenIDs` accidentally built from matches only | nothing | **no** |
+  | visibility lists a workflow that just closed | the soft error per signal | yes |
+  | visibility omits a workflow that just started | not reconciled this round | yes |
+
+  The last row is the one to be sure about: missing from the *list* is safe,
+  missing from the *feed* is what triggers a cancellation. Those are different
+  absences and it is easy to conflate them.
+
+  **The two rows marked no are worth sitting with.** Both are "the nesting
+  broke" — a feed that under-reports, or a `SeenIDs` that stopped being
+  unfiltered. Neither is detectable without memory of a previous poll, which a
+  Schedule-driven poller does not have. Possible answers to weigh when you get
+  there:
+
+  - a minimum absolute list size, since the national TFR list is never tiny
+  - require two consecutive polls to agree before cancelling anything
+  - a Temporal search attribute recording the last-seen time per workflow, so
+    "absent" becomes "absent for 30 minutes"
+
+  **The questions to be able to answer:**
+
+  - Why is `SeenIDs` every id rather than just the matches? What breaks if it
+    is narrowed, and would any test currently catch that?
+  - Why is a failed fetch hard but a failed reconcile soft?
+  - Why does `ReconcileRemovals` return `Skipped` rather than an error?
+  - What is the asymmetry being traded, in one sentence?
+
+  Related: [[idempotency-end-to-end]] — both parts come down to the same habit
+  of asking which direction an error points before deciding how to handle it.
+
 - [ ] **The redundant sync signal** — Part 8
 
   Half-understood. Come back once the poller actually exists and you can watch
