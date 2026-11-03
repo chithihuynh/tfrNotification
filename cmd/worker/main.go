@@ -95,11 +95,17 @@ func run() error {
 
 	w.RegisterWorkflowWithOptions(workflows.TFRLifecycleWorkflow,
 		workflow.RegisterOptions{Name: activities.LifecycleWorkflowType})
+	w.RegisterWorkflowWithOptions(workflows.TFRPollerWorkflow,
+		workflow.RegisterOptions{Name: activities.PollerWorkflowType})
 
 	w.RegisterActivityWithOptions(acts.PostMessage,
 		activity.RegisterOptions{Name: activities.PostMessageName})
 	w.RegisterActivityWithOptions(acts.FetchAndFilterTFRs,
 		activity.RegisterOptions{Name: activities.FetchAndFilterName})
+	w.RegisterActivityWithOptions(acts.EnsureLifecycle,
+		activity.RegisterOptions{Name: activities.EnsureLifecycleName})
+	w.RegisterActivityWithOptions(acts.ReconcileRemovals,
+		activity.RegisterOptions{Name: activities.ReconcileRemovalsName})
 
 	log.Info("worker starting",
 		"task_queue", cfg.TemporalTaskQueue,
