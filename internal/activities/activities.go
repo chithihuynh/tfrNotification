@@ -75,7 +75,7 @@ type TFRSnapshot struct {
 
 type FetchAndFilterOutput struct {
 	Matches  []TFRSnapshot `json:"matches"`
-	SeedIDs  []string      `json:"seen_ids"`
+	SeenIDs  []string      `json:"seen_ids"`
 	ListSize int           `json:"list_size"`
 }
 
@@ -94,7 +94,7 @@ func (a *Activities) FetchAndFilterTFRs(ctx context.Context) (*FetchAndFilterOut
 
 	// Convert
 	out := &FetchAndFilterOutput{
-		SeedIDs:  res.SeenIDs,
+		SeenIDs:  res.SeenIDs,
 		ListSize: len(entries),
 	}
 

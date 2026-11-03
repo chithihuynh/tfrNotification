@@ -37,7 +37,7 @@ func TestFetchAndFilterTFRs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Logf("list=%d matches=%d seen=%d", out.ListSize, len(out.Matches), len(out.SeedIDs))
+	t.Logf("list=%d matches=%d seen=%d", out.ListSize, len(out.Matches), len(out.SeenIDs))
 	for _, m := range out.Matches {
 		t.Logf("%s	fingerprint=%s", m.TFR.NotamID, m.FingerPrint)
 	}
