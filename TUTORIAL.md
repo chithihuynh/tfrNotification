@@ -83,8 +83,15 @@ to know where you are.
   - [Threading](#threading)
   - [The gap neither defence closes](#the-gap-neither-defence-closes)
   - [Check your work](#check-your-work-2)
-- [ ] [Part 8 — The poller, and dedupe without a race](#part-8--the-poller-and-dedupe-without-a-race)
+- [x] [Part 8 — The poller, and dedupe without a race](#part-8--the-poller-and-dedupe-without-a-race)
+  - [The contract file](#the-contract-file)
+  - [EnsureLifecycle](#ensurelifecycle)
+  - [The redundant signal](#the-redundant-signal)
   - [Detecting removals](#detecting-removals)
+  - [Two ways this view can lie](#two-ways-this-view-can-lie)
+  - [Exercise](#exercise-1)
+  - [Check your work](#check-your-work-3)
+  - [Run it for real](#run-it-for-real)
 - [ ] [Part 9 — The determinism trap](#part-9--the-determinism-trap)
 
 **Make it production-shaped**
@@ -3751,19 +3758,181 @@ run, err := a.Temporal.SignalWithStartWorkflow(
 )
 ```
 
-This is the neatest thing in the whole design, so it is worth spelling out what
-it buys. One call gives you:
+The server does this under the same lock that enforces id uniqueness:
+
+```
+is there a running execution with this id?
+   yes → deliver the signal to it
+   no  → start one, then deliver the signal to the new run
+```
+
+Which is the whole point. The atomicity you needed always existed *there*;
+check-then-act could not reach it, because the answer had to travel back to your
+code before you could act on it. Delete the branch and there is nothing left to
+race. Both failure paths go with it: no `AlreadyStarted`, because starting was
+conditional; no `NotFound`, because the signal is never sent to nothing.
+
+One call gives you three things:
 
 - **dedupe** — the id already exists, so no second workflow
 - **change detection** — the signal carries the current fingerprint
 - **delivery** — a running workflow gets the update
 
-There is no "is it running?" check to race against, and no separate code path
-for "new" versus "existing".
+> Brace for the argument list. It carries **two sets of arguments for two
+> different operations** — signal name and payload, then start options, workflow
+> type and workflow input. Read it as "signal this workflow, and here is how to
+> create it if it is absent."
 
-The cost is that a *freshly started* workflow immediately receives a sync signal
-identical to its own input. Rather than special-casing it, drain pending syncs at
-startup and treat any sync whose fingerprint matches as a no-op:
+### The contract file
+
+Before writing the activity you hit a wall. `EnsureLifecycle` lives in
+`internal/activities` and needs to name the workflow it starts — but the name
+constants are in `cmd/worker/main.go`, which is `package main` and **cannot be
+imported by anything.**
+
+Nor can they move to `workflows`: that package already imports `activities`, so
+`activities` importing it back is a cycle, which Go rejects outright.
+
+```
+workflows ──imports──> activities        ✓
+activities ──imports──> workflows        ✗ cycle
+```
+
+One direction only. So the names go in `internal/activities/contract.go`, and
+`workflows` reads them from there — the direction that already exists.
+
+The realisation is that a "contract" is not just names. It is **everything that
+crosses the workflow/activity boundary as serialised data or as an identifier:**
+
+```go
+const (
+    LifecycleWorkflowType = "TFRLifecycleWorkflow"
+    PollerWorkflowType    = "TFRPollerWorkflow"
+
+    PostMessageName       = "PostMessage"
+    FetchAndFilterName    = "FetchAndFilterTFRs"
+    EnsureLifecycleName   = "EnsureLifecycle"
+    ReconcileRemovalsName = "ReconcileRemovals"
+)
+
+const (
+    SignalSync    = "tfr-sync"
+    SignalRemoved = "tfr-removed"
+)
+
+type LifecycleInput struct { ... }   // moved from workflows
+type RemovalInfo struct { ... }      // moved from workflows
+
+func LifecycleWorkflowID(notamID string) string { ... }
+```
+
+Worth doing for its own sake, not only to break the cycle. A test can now assert
+the two sides agree. Before this, the workflow asked for `"PostMessage"` as a
+bare literal and the worker registered `"PostMessage"` as a *different* bare
+literal, and nothing checked they matched — a typo in either would compile fine
+and fail at runtime with `unable to find activityType=PostMesage`, in
+production, on the first message.
+
+### `EnsureLifecycle`
+
+`Activities` gains a Temporal client, plus the task queue and namespace it
+needs:
+
+```go
+type Activities struct {
+    Telegram telegram.Poster
+    FAA      *faa.Client
+    Filter   *filter.Filter
+
+    Temporal  client.Client
+    TaskQueue string
+    Namespace string
+}
+```
+
+This looks circular — the server schedules an activity, the worker runs it, the
+activity calls back into the server. It is fine, because **activities have no
+restrictions.** `PostMessage` already calls Telegram; `FetchAndFilterTFRs`
+already fetches from the FAA. An activity is just a function.
+
+So the rule is not "activities touch the outside world, workflows touch
+Temporal". It is: **anything whose answer could differ between two runs belongs
+in an activity** — including questions you ask Temporal itself.
+
+```go
+func (a *Activities) EnsureLifecycle(ctx context.Context, in EnsureLifecycleInput) (*EnsureLifecycleOutput, error) {
+    notamID := in.Snapshot.TFR.NotamID
+    wfID := LifecycleWorkflowID(notamID)
+
+    opts := client.StartWorkflowOptions{TaskQueue: a.TaskQueue}
+
+    run, err := a.Temporal.SignalWithStartWorkflow(
+        ctx, wfID,
+        SignalSync, in.Snapshot,
+        opts, LifecycleWorkflowType,
+        LifecycleInput{NotamID: notamID, Snapshot: in.Snapshot},
+    )
+    if err != nil {
+        return nil, fmt.Errorf("signal with start %s: %w", wfID, err)
+    }
+
+    return &EnsureLifecycleOutput{
+        WorkflowID: run.GetID(),
+        RunID:      run.GetRunID(),
+    }, nil
+}
+```
+
+Three things worth noting.
+
+**The output cannot tell you whether it started one.** `SignalWithStartWorkflow`
+returns an id and a run id, and no "I created this" flag. Not an oversight —
+knowing would mean asking, and not asking is the point.
+
+**The snapshot is passed twice**, as the signal payload and as the workflow
+input. That is the redundant signal below.
+
+**`run` is not awaited.** `run.Get(ctx, nil)` would block until the lifecycle
+workflow *finishes* — weeks, for a wildfire — and the activity would time out
+long before. You start it and walk away.
+
+That last point also answers "why not a child workflow?". A child's lifetime is
+tied to its parent by the parent close policy, and the poller is a short
+scheduled run that must exit in seconds. Lifecycle workflows have to outlive the
+poll that created them.
+
+### The redundant signal
+
+`SignalWithStartWorkflow` always delivers its signal — there is no "only if you
+started it" mode. So every workflow it starts begins life with one meaningless
+message in its mailbox: a sync carrying the same snapshot it was just handed as
+input.
+
+And it is not only at startup. **Every poll signals every matching TFR**, so the
+overwhelming majority of syncs the system ever delivers carry nothing new —
+roughly `12 TFRs × every 5 min × forever`, against a handful of real amendments
+in a TFR's whole life.
+
+Which is what makes Part 6's fingerprint guard load-bearing rather than
+defensive. Without it, every TFR posts "✏️ TFR updated" every five minutes until
+it expires. With it, a redundant sync costs one loop iteration:
+
+```
+INFO   waiting for the TFR to end    duration 96h57m35s
+DEBUG  NewTimer           TimerID 12 Duration 96h57m35s
+DEBUG  RequestCancelTimer TimerID 12
+DEBUG  sync carries no change        notam_id 6/4198
+INFO   waiting for the TFR to end    duration 96h57m35s
+DEBUG  NewTimer           TimerID 14 Duration 96h57m35s
+```
+
+Two timers created and one cancelled, to end up exactly where it started. That
+is the whole price. And the machinery that looks wasteful there is the same
+machinery that makes an amendment take effect — had that sync carried a real
+change, the second timer would have had a *different* duration.
+
+You can also drain the mailbox at startup, so the announcement is made from the
+freshest snapshot rather than from the input:
 
 ```go
 func (s *lifecycleState) drainSyncs(syncCh workflow.ReceiveChannel) {
@@ -3772,49 +3941,310 @@ func (s *lifecycleState) drainSyncs(syncCh workflow.ReceiveChannel) {
         if !syncCh.ReceiveAsync(&snap) {   // non-blocking
             return
         }
-        if snap.TFR != nil && snap.Fingerprint != s.snapshot.Fingerprint {
+        if snap.TFR != nil && snap.FingerPrint != s.snapshot.FingerPrint {
             s.snapshot = snap
         }
     }
 }
 ```
 
-So "modified" is just "a sync whose fingerprint differs". One mechanism, three
-jobs.
+`ReceiveAsync` takes a message if one is waiting and returns `false` immediately
+if the mailbox is empty — so this empties the channel and stops, never waiting.
+Note it updates the snapshot but posts nothing: draining is about **starting from
+the right state**, not about reporting transitions.
+
+Be honest about what it buys, though. It only matters when two polls land before
+the workflow's first task runs, which needs a worker that is down, mid-deploy or
+badly backlogged. In the common case there is exactly one pending sync, identical
+to the input, and the guard was going to absorb it anyway.
 
 ### Detecting removals
 
-The poller runs from a Schedule, so each run is a fresh execution with no memory.
-To find TFRs that vanished, ask Temporal which lifecycle workflows are running:
+A TFR's end is often invisible. The FAA feed never says "cancelled" — the NOTAM
+simply stops appearing. So absence is the only signal there is, and noticing an
+absence means remembering what was present.
 
-```go
-resp, err := a.Temporal.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
-    Namespace: a.Cfg.TemporalNamespace,
-    Query:     `WorkflowType = "TFRLifecycleWorkflow" AND ExecutionStatus = "Running"`,
-})
+The poller cannot remember. Part 10 runs it from a Schedule, and a Schedule
+starts a **new execution** on every firing: new run, empty state, no
+recollection of five minutes ago.
+
+Here is the move: you already have a durable record of every tracked TFR, and it
+is not a database you built. It is **the set of running lifecycle workflows.**
+
+```
+things we are tracking  = running lifecycle workflows   (ask Temporal)
+things currently real   = this poll's NOTAM ids         (ask the FAA)
+removed                 = the first set minus the second
 ```
 
-Signal any whose NOTAM is absent from the current list.
+No extra storage, nothing to keep in sync, and it survives worker restarts
+because Temporal is holding it. That is a different way to think about workflow
+state than "a workflow is a job that runs": each lifecycle workflow is a **live,
+queryable fact** — *this TFR is being watched* — and the collection is a view you
+can read.
 
-Visibility is **eventually consistent** — a workflow may not appear immediately
-after starting. That is fine here: a TFR that briefly fails to show up gets
-signalled on the next poll. Design for the delay rather than assuming freshness.
+```go
+query := fmt.Sprintf(
+    `WorkflowType = %q AND ExecutionStatus = "Running"`, LifecycleWorkflowType)
+
+resp, err := a.Temporal.ListWorkflow(ctx,
+    &workflowservice.ListWorkflowExecutionsRequest{
+        Namespace:     a.Namespace,
+        Query:         query,
+        PageSize:      100,
+        NextPageToken: token,
+    })
+```
+
+Four details:
+
+- **`ListWorkflow` must be in an activity.** Its answer changes between replays.
+- **Paginate.** Twelve TFRs fit one page today; a bad fire season, or a shared
+  namespace, does not. A paginated API called once is a bug that only appears
+  under load.
+- **`%q` from the constant**, so a rename cannot desync the query from the
+  registration.
+- **Compare in the normalised space.** Do not reverse `NormalizedID` — build the
+  ids forward with the same function the poller starts them with:
+
+  ```go
+  expected := make(map[string]bool, len(in.SeenIDs))
+  for _, notamID := range in.SeenIDs {
+      expected[LifecycleWorkflowID(notamID)] = true
+  }
+  ```
+
+### Two ways this view can lie
+
+**The list lags.** Visibility is eventually consistent, so a workflow started
+seconds ago may be absent. That is the **safe** direction: you simply do not
+consider it, and it is reconciled next round. The mirror case needs care — a
+workflow that just *closed* can still be listed, so signalling it returns
+`NotFound`. That has to be a soft error, or one stale entry fails the whole poll.
+
+**The feed lied first**, and this one is dangerous. Reconciliation asks "which
+tracked TFRs are missing from the feed?", which assumes the feed is *complete*.
+If it is not, every tracked TFR looks removed at once:
+
+```
+FAA returns a truncated list (half an outage, 200 OK with 3 entries)
+  → SeenIDs has 3 ids
+  → 12 running workflows, 11 unmatched
+  → 11 × "❌ TFR cancelled"
+```
+
+Eleven false cancellations for restrictions still in force — and the workflows
+then *complete*, so nothing is left alive to correct itself next poll.
+
+Which is what `ListSize` on `FetchAndFilterOutput` is for:
+
+```go
+switch {
+case in.ListSize == 0:
+    out.Skipped = "the FAA list was empty"
+case in.ListSize < len(running):
+    out.Skipped = fmt.Sprintf("the FAA list had %d entries but %d TFRs are tracked",
+        in.ListSize, len(running))
+}
+if out.Skipped != "" {
+    return out, nil      // a decision, not a failure
+}
+```
+
+The second case works because of how the three quantities nest:
+
+```
+running workflows ⊆ Matches ⊆ SeenIDs      and  len(SeenIDs) == ListSize
+```
+
+You cannot be tracking more TFRs than exist in the whole feed, so a list smaller
+than what you track cannot be the truth. Every guard here is a consequence of
+that nesting — which is also why `SeenIDs` must be **every** id seen, matched or
+not. A TFR amended out of your region is still *in* the feed, so it is not
+removed; it is a different event, and the unused `StepOutOfArea` is waiting for
+it in Part 9.
+
+Note the skip returns `out`, not an error. Skipping is a *decision* — the poll
+worked and declined to act on a list it does not trust. An error would make
+Temporal retry against the same bad list.
+
+> The recurring judgment: **when two error directions cost very differently, bias
+> the code deliberately toward the cheaper one.** Skipping costs five minutes of
+> staleness. Acting on a bad list costs mass misinformation plus the machinery
+> that would have fixed it.
 
 ### Exercise
 
-Write `PollerWorkflow`. Keep it simple: one activity to fetch and filter, one
-`EnsureLifecycle` per match, one reconciliation call.
+Write `PollerWorkflow`. One `FetchAndFilterTFRs`, one `EnsureLifecycle` per
+match, one `ReconcileRemovals`.
 
-Make a per-TFR failure **soft** — log it, record it in the output, and carry on.
-One malformed NOTAM must not stop the other nine from being tracked:
+The substance is that the same `if err != nil` gets **three different answers**:
+
+| step | on failure | why |
+|---|---|---|
+| fetch | **hard** — `return nil, err` | no list means no work, and reconciling against nothing is dangerous |
+| ensure, per TFR | **soft** — record and `continue` | the other matches are independent and still need tracking |
+| reconcile | **soft** — record and return | the ensures already succeeded; this costs five minutes of delay |
+
+Getting these wrong is the main way a poller goes bad. Make the fetch soft and
+you reconcile against an empty list. Make the per-TFR case hard and one bad
+NOTAM silently stops eleven TFRs from being tracked at all.
+
+> **A trap worth walking into.** Write the soft branch:
+>
+> ```go
+> if err != nil {
+>     log.Error("could not ensure lifecycle", "notam_id", notamID, "error", err)
+>     out.SoftErrors = append(out.SoftErrors, notamID+": "+err.Error())
+>     continue
+> }
+> ```
+>
+> With only `StartToCloseTimeout` set — as the lifecycle workflow has — **that
+> `continue` is unreachable.** Temporal's default `RetryPolicy` has
+> `MaximumAttempts: 0`, meaning unlimited, so a failing activity is retried
+> forever with backoff and `Get` never returns. The poll blocks on TFR #3 and
+> never reaches #4.
+>
+> A soft error only exists if the activity is allowed to *finally* fail:
+>
+> ```go
+> actx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+>     StartToCloseTimeout:    30 * time.Second,  // one attempt
+>     ScheduleToCloseTimeout: 2 * time.Minute,   // all attempts plus waits
+>     RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 3},
+> })
+> ```
+>
+> The two timeouts are not redundant. `StartToClose` is how Temporal **detects**
+> a lost attempt — a dead worker does not report in, so only a clock can tell
+> "still working" from "gone", and without one a stuck attempt silently consumes
+> the entire `ScheduleToClose` window. `ScheduleToClose` is what **stops** the
+> retrying. One creates retries, the other ends them.
+>
+> **"Handle the error softly" and "retry forever" are contradictory
+> instructions.** If you intend to carry on past a failure, you have to tell
+> Temporal that failure is a possible outcome — otherwise the default quietly
+> wins and your error branch is decoration.
+
+Keep the loop **sequential**. Parallel futures would be deterministic and legal,
+but each `EnsureLifecycle` is one fast RPC, twelve take under a second, and the
+parallel version doubles the code while making the soft-error bookkeeping
+fiddlier.
+
+Return a `PollerOutput` rather than only logging, so `temporal workflow show` on
+a past run tells you what happened.
+
+### Check your work
+
+Four tests, and three of them are about those three failure answers.
+
+| Scenario | Expected |
+|---|---|
+| two matches, five seen ids | two `EnsureLifecycle` calls in list order; reconcile gets **all five** ids |
+| one TFR's ensure fails | workflow **completes with no error**; the other is ensured; reconcile still runs |
+| the fetch fails | workflow **errors**; `ensureCalls` and `reconcileCalls` are both **empty** |
+| reconcile fails | workflow completes; `Ensured` still 1; the soft error names the step; nothing signalled |
+
+Stand in for all three activities the way `recorder` stands in for
+`PostMessage`: plain functions registered under the real names, with fields
+saying what they should do and fields recording what was asked.
 
 ```go
-if err != nil {
-    log.Error("could not ensure lifecycle", "notam_id", m.TFR.NotamID, "error", err)
-    out.SoftErrors = append(out.SoftErrors, ...)
-    continue
+type pollerStub struct {
+    fetch     *activities.FetchAndFilterOutput
+    fetchErr  error
+    ensureErr map[string]error   // notam id -> the error to return for it
+    ...
+    ensureCalls    []string
+    reconcileCalls []activities.ReconcileRemovalsInput
 }
 ```
+
+A test double has two jobs: **behave** on the way in, **record** on the way out.
+`ensureErr` as a map is what lets one run have some TFRs fail and others not —
+and most tests never set it, so it stays a nil map, which reads perfectly safely.
+
+Three things these tests pin down that nothing else does:
+
+**The ordering assertion.** `ensureCalls[0]` then `[1]`. A determinism guard
+disguised as an ordering check — it fails if someone converts the loop to
+parallel futures collected out of order.
+
+**`len(rec.SeenIDs) == 5`, not 2.** This is the test that catches `SeenIDs`
+narrowed to matches only. Put the consequence in the failure message so a future
+reader does not simply change the 5 to a 2.
+
+**The retry count.** `6/4198` should appear in `ensureCalls` exactly **three**
+times. That number is a direct test of the activity options:
+
+| `ensureCalls` shows | means |
+|---|---|
+| ×3 | `MaximumAttempts: 3`, as configured |
+| ×1 | retries disabled |
+| ×lots | `MaximumAttempts` unset — only `ScheduleToCloseTimeout` stopped it |
+| test hangs | neither bound set, and the soft-error branch is unreachable |
+
+> **Why the hard and soft tests are both needed.** Each one alone can be
+> satisfied by wrong code:
+>
+> | if you only had | the lazy way to pass it | the bug that ships |
+> |---|---|---|
+> | the soft test | make *everything* soft | mass false cancellation |
+> | the hard test | make *everything* hard | one bad NOTAM blocks eleven |
+>
+> Nothing in the source announces that the difference is deliberate — three
+> `if err != nil` blocks, 26 lines apart, with `return nil, err`, `continue` and
+> `return out, nil` as the only distinguishing marks. To a future reader that
+> looks like an **inconsistency**, the kind of thing you tidy up. One test per
+> situation is what records the difference; a single test can only ever pin one
+> side, and "make them consistent" will always look like an improvement.
+>
+> A comment cannot do this job, because a comment cannot fail a build. Someone
+> can change `return nil, err` to `continue` and leave the comment above it,
+> now describing code that no longer exists.
+
+### Run it for real
+
+Worth doing before Part 9, because the poller is the first part where the whole
+system moves on its own.
+
+```
+temporal server start-dev                                      # terminal 1
+FILTER_MODE=state DRY_RUN=true go run ./cmd/worker             # terminal 2
+
+temporal workflow start \                                      # terminal 3
+  --task-queue tfr-notifier \
+  --type TFRPollerWorkflow \
+  --workflow-id poll-manual-1
+```
+
+`DRY_RUN=true` matters — otherwise every match posts a live message. `--type` is
+the registered name, not the Go identifier. And `make schedule` will not work
+yet; `cmd/scheduler-setup` arrives in Part 10.
+
+Run the poll **twice**. The first starts a lifecycle workflow; the second is the
+one where it already exists, so the sync has somewhere to land and you can watch
+the trace above happen.
+
+```
+temporal workflow list
+   Status     WorkflowId            Type                  StartTime
+  Running    tfr-6_4198     TFRLifecycleWorkflow  30 seconds ago
+  Completed  poll-manual-1  TFRPollerWorkflow     30 seconds ago
+```
+
+Three things to notice in `temporal workflow show`:
+
+- **`tfr-6_4198`** — the id contract, round-tripped. Your Part 7 idempotency keys
+  are now scoped by this instead of a test placeholder.
+- **Six history events per activity call** — three for the activity, three for
+  the workflow task that handles its result. A workflow amended daily for months
+  accumulates these forever, replayed from event 1 every time a worker picks it
+  up. That is Part 11's entire motivation, visible in one listing.
+- **You can reuse `poll-manual-1`** once the previous run closed. That is
+  `WorkflowIDReusePolicy` — the same behaviour `EnsureLifecycle` relies on so a
+  reissued NOTAM gets a fresh workflow under the same id.
 
 ---
 

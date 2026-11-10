@@ -754,7 +754,7 @@ func TestWaitSyncRevertedAmendment(t *testing.T) {
 		t.Fatal("amendment 2 must differ, or the sync guard discards it")
 	}
 
-	// Alrady burning when first seen, so there is no ACTIVE transition.
+	// Already burning when first seen, so there is no ACTIVE transition.
 	env.SetStartTime(tfr.Start.Add(7 * 24 * time.Hour))
 
 	const (
