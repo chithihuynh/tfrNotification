@@ -615,6 +615,105 @@ func TestWaitSyncChangedFingerprint(t *testing.T) {
 
 }
 
+// --- amended out of the region --------------------------------------------
+
+// A wildfire is contained and the FAA amends the TFR down to a circle that no
+// longer reaches the region. The workflow should post the departure message,
+// must NOT also post "TFR updated", and must complete — it has stopped
+// tracking this TFR for good.
+//
+// Note what decides the outcome: rec.regionAnswer, not the geometry. The radius
+// change is only there so the fingerprint differs and the amendment gets past
+// the "sync carries no change" guard. The region verdict comes from the stubbed
+// activity, which is the whole point of Part 9 — the workflow never computes it.
+func TestWaitSyncAmendedOutOfRegion(t *testing.T) {
+	var s testsuite.WorkflowTestSuite
+	env := s.NewTestWorkflowEnvironment()
+
+	rec := newRecorder()
+	rec.register(env)
+
+	entry := faa.ListEntry{
+		NotamID: "6/5678", Type: "HAZARDS", Facility: "ZDV", State: "CO",
+		Description: "15NM W of Fort Collins, CO, Tuesday, September 22, 2026 UTC",
+	}
+
+	tfr := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+
+	// Premise. With no end time there is no end timer, so the ONLY way this
+	// workflow can complete is the departure. A fixture with an end time would
+	// let the timer finish it and the test would pass for the wrong reason.
+	if tfr.HasEnd() {
+		t.Fatal("fixture should have no end time; the whole test depends on it")
+	}
+
+	// A week in: already burning when we first see it, so there is no ACTIVE
+	// transition to report and the announcement is the only message.
+	alreadyBurningFor := 7 * 24 * time.Hour
+	env.SetStartTime(tfr.Start.Add(alreadyBurningFor))
+
+	// The amended TFR. A different radius means a different fingerprint.
+	amended := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+	amended.Areas[0].Shapes[0].RadiusNM = 3
+
+	twoDaysIn := 2 * 24 * time.Hour
+
+	env.RegisterDelayedCallback(func() {
+		// Premise: nothing but the announcement so far. Without this, a bug
+		// that posted early would still leave the counts below looking right.
+		if rec.count() != 1 {
+			t.Errorf("before the amendment: %d messages, want 1", rec.count())
+		}
+
+		// Set here rather than at the top of the test to make the timing
+		// explicit: no region check happens until an amendment arrives, so
+		// before this moment the stub's answer is never consulted.
+		rec.regionAnswer = false
+
+		env.SignalWorkflow(activities.SignalSync, activities.TFRSnapshot{
+			TFR:         amended,
+			FingerPrint: amended.Fingerprint(),
+		})
+	}, twoDaysIn)
+
+	env.ExecuteWorkflow(TFRLifecycleWorkflow, lifecycleInput(tfr))
+
+	// --- it stopped, cleanly ---------------------------------------------
+
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete; a departure should end it")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow returned an error: %v", err)
+	}
+
+	// --- it said the right thing, once ------------------------------------
+
+	if rec.count() != 2 {
+		t.Fatalf("got %d messages, want 2 (New, out of area)", rec.count())
+	}
+	if rec.countContaining("no longer affects") != 1 {
+		t.Error("want exactly one 'no longer affects' message")
+	}
+	if rec.countContaining("TFR updated") != 0 {
+		t.Error("a departure must not also post 'TFR updated'; " +
+			"the check has to run BEFORE the update post, not after")
+	}
+	if rec.countContaining("TFR ended") != 0 {
+		t.Error("a departed TFR has no end to announce")
+	}
+
+	// --- it asked about the AMENDED shapes --------------------------------
+
+	if len(rec.regionCalls) != 1 {
+		t.Fatalf("CheckRegion called %d times, want 1", len(rec.regionCalls))
+	}
+	if got := rec.regionCalls[0].Areas[0].Shapes[0].RadiusNM; got != 3 {
+		t.Errorf("CheckRegion was asked about radius %v, want 3 — "+
+			"it must be handed the amendment, not the original snapshot", got)
+	}
+}
+
 // A wildfire TFR is filed with no end time. Part way through, the FAA amends it
 // to publish one. The workflow must arm a timer it did not have before, and
 // close out with "ended" rather than "cancelled".

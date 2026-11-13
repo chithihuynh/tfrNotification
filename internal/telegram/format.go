@@ -166,10 +166,30 @@ func FormatCancelled(t *faa.TFR) string {
 		esc(shortWhere(t)), esc(t.NotamID))
 }
 
-// FormatOutOfArea is the final reply when an amendment moves a TFR out of the region.
-func FormatOutOfArea(t *faa.TFR) string {
-	return fmt.Sprintf("↩️ <b>TFR no longer affects the %s</b> — the amended area no longer reaches the region. This feed will stop tracking it.\nNOTAM: %s",
-		esc(RegionLabel), esc(t.NotamID))
+// FormatOutOfArea is the final reply when an amendment moves a TFR out of the
+// region. changes is the human-readable diff from TFR.Changes.
+//
+// The diff is included because this is the ONLY message the reader gets about
+// the amendment: the workflow deliberately does not also post "TFR updated",
+// since the change was the mechanism of the departure rather than news in its
+// own right. Carrying the reason here keeps that to one notification without
+// losing the detail.
+//
+// changes may be empty — a TFR can leave the region through something Changes
+// does not describe — so the line is conditional, as in FormatUpdated.
+func FormatOutOfArea(t *faa.TFR, changes []string) string {
+	var b strings.Builder
+
+	fmt.Fprintf(&b, "↩️ <b>TFR no longer affects the %s</b>\n", esc(RegionLabel))
+	fmt.Fprintf(&b, "NOTAM: %s\n", esc(t.NotamID))
+
+	if len(changes) > 0 {
+		fmt.Fprintf(&b, "What changed: %s\n", esc(joinChanges(changes)))
+	}
+
+	b.WriteString("The amended area no longer reaches the region. This feed will stop tracking it.\n")
+
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // endLine renders the expiry, or says plainly that there is not one. A TFR with

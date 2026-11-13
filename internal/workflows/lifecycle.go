@@ -397,7 +397,7 @@ func (s *lifecycleState) wait(deadline time.Time) (waitResult, error) {
 
 		if !inRegion {
 			outID, err := s.post(telegram.StepOutOfArea,
-				telegram.FormatOutOfArea(incoming.TFR))
+				telegram.FormatOutOfArea(incoming.TFR, changes))
 			if err != nil {
 				return waitDone, err
 			}

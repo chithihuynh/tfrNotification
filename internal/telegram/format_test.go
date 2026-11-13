@@ -192,9 +192,25 @@ func TestFollowUpMessages(t *testing.T) {
 		t.Errorf("cancelled message should explain why:\n%s", cancelled)
 	}
 
-	out := FormatOutOfArea(tfr)
+	out := FormatOutOfArea(tfr, []string{"area shrank from 12 to 3 NM radius"})
 	if !strings.Contains(out, "no longer affects the Front Range") {
 		t.Errorf("out-of-area message wrong:\n%s", out)
+	}
+	// This is the reader's only message about the amendment, so it has to say
+	// how the TFR left, not just that it did.
+	if !strings.Contains(out, "What changed: area shrank from 12 to 3 NM radius") {
+		t.Errorf("out-of-area message should explain how it left:\n%s", out)
+	}
+
+	// changes may be empty, because a TFR can leave the region through
+	// something Changes() does not describe. The line must be omitted rather
+	// than left dangling with nothing after the colon.
+	bare := FormatOutOfArea(tfr, nil)
+	if strings.Contains(bare, "What changed") {
+		t.Errorf("out-of-area message should omit the line when there is nothing to say:\n%s", bare)
+	}
+	if !strings.Contains(bare, "no longer affects the Front Range") {
+		t.Errorf("out-of-area message wrong with no changes:\n%s", bare)
 	}
 }
 
