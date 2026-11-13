@@ -26,6 +26,18 @@ const (
 	SignalRemoved = "tfr-removed"
 )
 
+// Schedule and poll identities.
+//
+// The schedule id is not written into workflow history, but it is the handle
+// every operator command uses — `temporal schedule describe --schedule-id
+// tfr-poller-schedule` — so it is just as much a name you cannot change
+// casually. PollerWorkflowID is wire format in the usual sense: it lands in
+// WorkflowExecutionStarted.
+const (
+	PollerScheduleID = "tfr-poller-schedule"
+	PollerWorkflowID = "tfr-poll"
+)
+
 // LifecycleInput is what a lifecycle workflow is started with. It crosses the
 // boundary as JSON, so it lives here beside the names.
 type LifecycleInput struct {

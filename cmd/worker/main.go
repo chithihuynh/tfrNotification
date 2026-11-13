@@ -41,6 +41,13 @@ func run() error {
 		log.Warn(w)
 	}
 
+	// Fail at startup rather than on the first message. The worker is the one
+	// binary that actually posts, so it is the one that checks: scheduler-setup
+	// only talks to Temporal and must not be held up by a missing bot token.
+	if err := cfg.RequireTelegram(); err != nil {
+		return err
+	}
+
 	telegram.SetRegionLabel(cfg.RegionLabel)
 
 	// --- your dependencies -------------------------------------------------
