@@ -718,6 +718,115 @@ func TestWaitSyncAmendedOutOfRegion(t *testing.T) {
 	}
 }
 
+// --- the region check itself fails ----------------------------------------
+
+// The region check is broken — a missing registration, an unreadable polygon
+// file, a panic in the geometry. The workflow must NOT treat "no answer" as
+// "it left": it posts the update as usual and keeps tracking, because the one
+// unrecoverable mistake is going silent on a restriction that is still there.
+//
+// It must also not FAIL. Returning the error from wait() would propagate up and
+// end the workflow, which stops the tracking just as surely as a false answer.
+func TestWaitSyncRegionCheckFailsKeepsTracking(t *testing.T) {
+	var s testsuite.WorkflowTestSuite
+	env := s.NewTestWorkflowEnvironment()
+
+	rec := newRecorder()
+
+	// Every CheckRegion call fails. Three attempts, then the workflow gives up
+	// on the check — which is only possible because stillInRegion caps the
+	// retries. With s.actx's unlimited default this test would hang.
+	rec.regionErr = errors.New("region polygon unreadable")
+
+	rec.register(env)
+
+	entry := faa.ListEntry{
+		NotamID: "6/5678", Type: "HAZARDS", Facility: "ZDV", State: "CO",
+		Description: "15NM W of Fort Collins, CO, Tuesday, September 22, 2026 UTC",
+	}
+
+	tfr := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+
+	// Premise. No end time means no end timer, so nothing but a signal can
+	// finish this workflow — and the removal below is the only one that will.
+	if tfr.HasEnd() {
+		t.Fatal("fixture should have no end time; the whole test depends on it")
+	}
+
+	alreadyBurningFor := 7 * 24 * time.Hour
+	env.SetStartTime(tfr.Start.Add(alreadyBurningFor))
+
+	// The fire grows. A different radius means a different fingerprint, so this
+	// reaches the region check rather than being screened out.
+	amended := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+	amended.Areas[0].Shapes[0].RadiusNM = 12
+
+	twoDaysIn := 2 * 24 * time.Hour
+
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(activities.SignalSync, activities.TFRSnapshot{
+			TFR:         amended,
+			FingerPrint: amended.Fingerprint(),
+		})
+	}, twoDaysIn)
+
+	// An hour later the update should be out and the workflow still alive.
+	env.RegisterDelayedCallback(func() {
+		if rec.countContaining("TFR updated") != 1 {
+			t.Errorf("a failed region check must not suppress the update: "+
+				"%d 'TFR updated' messages, want 1", rec.countContaining("TFR updated"))
+		}
+		if rec.countContaining("no longer affects") != 0 {
+			t.Error("a failed region check must not be read as a departure")
+		}
+	}, twoDaysIn+time.Hour)
+
+	// The fire is contained and the NOTAM is withdrawn. This is the workflow's
+	// only way out, so reaching it at all proves it was still tracking.
+	threeDaysIn := 3 * 24 * time.Hour
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(activities.SignalRemoved,
+			activities.RemovalInfo{Reason: "no longer on the FAA list"})
+	}, threeDaysIn)
+
+	env.ExecuteWorkflow(TFRLifecycleWorkflow, lifecycleInput(tfr))
+
+	// --- it survived the failure -----------------------------------------
+
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete")
+	}
+	// The important one. A broken region check is a logged warning, not a
+	// failed workflow.
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("a failed region check must not fail the workflow: %v", err)
+	}
+
+	// --- it kept tracking to the end -------------------------------------
+
+	if rec.count() != 3 {
+		t.Fatalf("got %d messages, want 3 (New, updated, cancelled)", rec.count())
+	}
+	if rec.countContaining("TFR cancelled") != 1 {
+		t.Error("the workflow should still have been listening for the removal")
+	}
+	if rec.countContaining("no longer affects") != 0 {
+		t.Error("a failed region check must never post a departure")
+	}
+
+	// It did ask — recorded before the stub's error, so a failure still counts.
+	//
+	// Three, not one: the stub records every ATTEMPT, and stillInRegion caps
+	// retries at three. That makes this assertion do double duty — it also
+	// pins the retry policy down. Remove MaximumAttempts and the activity
+	// retries without limit, which does not fail here, it HANGS until the test
+	// environment's own timeout.
+	if len(rec.regionCalls) != 3 {
+		t.Errorf("CheckRegion attempted %d times, want 3 (the retry cap)",
+			len(rec.regionCalls))
+	}
+}
+
 // A wildfire TFR is filed with no end time. Part way through, the FAA amends it
 // to publish one. The workflow must arm a timer it did not have before, and
 // close out with "ended" rather than "cancelled".
