@@ -92,7 +92,17 @@ to know where you are.
   - [Exercise](#exercise-1)
   - [Check your work](#check-your-work-3)
   - [Run it for real](#run-it-for-real)
-- [ ] [Part 9 — The determinism trap](#part-9--the-determinism-trap)
+- [x] [Part 9 — The determinism trap](#part-9--the-determinism-trap)
+  - [What replay actually checks](#what-replay-actually-checks)
+  - [Why the polygon is different from the TFR](#why-the-polygon-is-different-from-the-tfr)
+  - [Config is innocent; the `if` arms it](#config-is-innocent-the-if-arms-it)
+  - [The one exception: `RegionLabel`](#the-one-exception-regionlabel)
+  - [CheckRegion](#checkregion)
+  - [What actually crosses the boundary](#what-actually-crosses-the-boundary)
+  - [Calling it from wait()](#calling-it-from-wait)
+  - [Four ordering decisions](#four-ordering-decisions)
+  - [Testing it](#testing-it)
+  - [Check your work](#check-your-work-4)
 
 **Make it production-shaped**
 
@@ -4252,43 +4262,679 @@ Three things to notice in `temporal workflow show`:
 
 Here is a decision that looks obviously safe and is not.
 
-When a TFR is amended, re-check whether it still overlaps your region. That
-check is a pure function: no I/O, no clock, no randomness. So call it inline?
+When a TFR is amended, re-check whether it still overlaps your region. The
+check is a pure function — no I/O, no clock, no randomness — so calling it
+inline from workflow code feels like the plainly correct thing to do.
 
 ```go
 // looks fine. is a bug.
-if !region.OverlapsTFR(newTFR) {
-    post("no longer affects the Front Range")
-    return nil
+if !region.OverlapsTFR(incoming.TFR) {
+    s.post(telegram.StepOutOfArea, telegram.FormatOutOfArea(incoming.TFR))
+    return waitDone, nil
 }
 ```
 
-**The region comes from a file read at worker start.** Edit
-`configs/front_range.geojson`, redeploy, and a workflow that started last week
-replays with a *different polygon* than it originally used. It takes a branch
-history says it did not take, and Temporal fails the workflow with a
-non-determinism error.
+This part is mostly one idea, and the code is small. It is here because the idea
+is the one most likely to cost you a production incident later.
 
-Purity is not the test. The test is: **could this produce a different answer on
-replay than it did originally?** Anything reading configuration, embedded data,
-or package-level state that varies between deployments can.
+### What replay actually checks
 
-The fix is to run it as an activity, so the result is recorded in history:
+Picture an assistant with amnesia. Every time they wake up they cannot remember
+anything they did, so they re-read the checklist from line 1 and walk down it
+again. They do not *redo* the work; they keep a diary of what was already done,
+and tick each checklist line off against the diary as they go.
+
+The rule is: **the checklist must produce the same actions, in the same order,
+as the diary records.** Line 4 says "set a timer", diary entry 4 says "set a
+timer" — fine, carry on. Line 4 says "go home", diary says "set a timer" — the
+assistant freezes. It has no way to know which version of reality is true, so
+it refuses to continue.
+
+The diary is Temporal's event history. The checklist is your workflow function.
+The actions being compared are **commands**: start an activity, start a timer,
+complete the workflow.
+
+Now put this line on the checklist:
+
+> *Look at the county map on the office wall. If the fire is inside the county,
+> keep waiting. If not, send the "not our problem" letter and go home.*
+
+The map is **on the wall**, not in the diary. Somebody can redraw it overnight.
+When they do, the assistant walks the same checklist, reads a different map, and
+takes a different action than the diary says it took. Freeze.
+
+### Why the polygon is different from the TFR
+
+It is tempting to summarise this as "the TFR can change, so re-check it in an
+activity." That is not it, and getting the direction right matters.
+
+The TFR's own geometry is perfectly safe. It arrives in the signal payload, is
+stored in `s.snapshot`, and is recorded in workflow history. On replay it comes
+back byte-identical. **Durable state is never the problem.**
+
+The thing that can change is *your polygon*. `cmd/worker/main.go` builds it at
+startup:
 
 ```go
-var out activities.CheckRegionOutput
-err := workflow.ExecuteActivity(s.actx, activities.CheckRegionName,
-    activities.CheckRegionInput{TFR: s.snapshot.TFR}).Get(s.ctx, &out)
+region, err := geo.LoadRegion(cfg.RegionGeoJSONPath, cfg.RegionBufferNM)
 ```
 
-There is a real exception, and knowing it sharpens the rule. `telegram.RegionLabel`
-is also package state set at startup, and it *is* read from workflow code — but
-it only affects message **text**, never a branch. Temporal compares the sequence
-of commands, not activity arguments. Changing it cannot cause a replay to
-diverge.
+That reads a file off disk. Redeploy with `REGION_BUFFER_NM=10` instead of 25,
+or edit `configs/front_range.geojson`, and the new worker holds a different
+polygon than the one that ran the workflow last week.
 
-So: **config that steers control flow belongs in an activity. Config that only
-shapes an activity's payload can be read inline.** Be sure which one you have.
+So `region.OverlapsTFR(tfr)` is a pure function of its inputs — and one of those
+inputs is worker-local and mutable. **Purity of the function tells you nothing
+when an argument comes from outside history.**
+
+Here is how it breaks, concretely:
+
+| When | What happens |
+|---|---|
+| Nov 1 | TFR 6/4198 appears, 5 NM near Pagosa Springs. Buffer is 25 NM, it overlaps. Workflow starts, posts "New TFR", settles into `wait()` on a timer. |
+| Nov 3 | You redeploy with `REGION_BUFFER_NM=10`. The new worker loads a narrower polygon. |
+| Nov 3, +10m | A sync signal arrives. The worker holding that workflow was restarted, so it must **replay** from line 1 to rebuild `s.snapshot`, `s.postedSteps`, `s.amendments`. |
+| | Replay reaches your `if`, calls `OverlapsTFR` with *today's* 10 NM polygon, gets `false`, and wants to post "out of area" and return. |
+| | History says a timer was started at that point. Mismatch. Non-determinism error. |
+
+And then it retries forever, because nothing about it is transient. Same code,
+same history, same file on disk, same wrong answer, every time. Temporal's whole
+safety net is built for failures that heal by waiting, and this one does not.
+The only ways out are to change the code, restore the old file, or terminate the
+workflow.
+
+The part that catches people: **replay is not a disaster-recovery event.** It
+happens every time a workflow is brought back into memory — after a deploy,
+after a worker restart, after the workflow sat idle long enough to be evicted
+from cache. Lifecycle workflows live for days. They get replayed constantly. So
+"this only breaks if something goes wrong" is backwards; the breakage is
+scheduled for your next deploy that touches the region config, and it only bites
+the long-running workflows you most wanted to keep.
+
+### Config is innocent; the `if` arms it
+
+One important qualifier, because it is easy to over-learn this lesson.
+
+**Right now you can change `REGION_BUFFER_NM` mid-wildfire and nothing breaks.**
+No workflow code reads it. The buffer reaches `geo.Region`, which reaches
+`filter.Filter`, which lives on `Activities` — so it is only ever read inside
+`FetchAndFilterTFRs`. Activities are not replayed. Their *results* are in
+history; their code never runs twice for one attempt.
+
+So the rule is not "changing config breaks determinism". It is:
+
+> Changing config breaks determinism **only if workflow code reads that config**.
+
+And even then, only for executions whose history was written under the old
+value. Workflows started after the change read the new polygon at event 1 and
+record decisions consistent with it all the way down. Which is the cruel part:
+exposure scales with how long-lived and important a workflow is.
+
+### The one exception: `RegionLabel`
+
+`telegram.RegionLabel` is the same *kind* of value — a package-level var set once
+at worker start from `REGION_LABEL`, changeable on any redeploy. And it **is**
+read directly from workflow code, every time a message is formatted.
+
+That is safe, and knowing why sharpens the whole rule.
+
+Replay compares the **sequence of commands**. It does not compare the arguments
+you passed to an activity.
+
+```go
+// Steers a branch. Two different polygons -> two different command sequences.
+if !region.OverlapsTFR(incoming.TFR) {
+    s.post(telegram.StepOutOfArea, ...)   // command A, then complete
+    return waitDone, nil
+}
+// ...otherwise fall through and arm a timer     // command B
+
+// Steers nothing. Two different labels -> the same one command, different payload.
+text := telegram.FormatNew(s.snapshot.TFR, now)   // "New TFR — Colorado" vs "— Front Range"
+s.post(telegram.StepNew, text)                    // PostMessage, either way
+```
+
+Top case: yesterday's worker fell through, today's worker posts and completes.
+History says "timer started", the replaying code says "schedule PostMessage".
+Divergence.
+
+Bottom case: history says "schedule PostMessage", the replaying code says
+"schedule PostMessage". Match. Nobody looks inside the payload. The replayed
+message text differs from what was actually sent to Telegram, and that is
+harmless — the real send already happened, in an activity, and its result is in
+history.
+
+So the test is not "can this value change?" but:
+
+> **Could a change to this value change the shape of the command sequence?**
+
+Cosmetic values pass. Anything feeding an `if`, a loop bound, or a timer
+duration fails.
+
+The exception is narrow and one line of code away from breaking, which is why
+the doc comment on `RegionLabel` reads as a warning rather than a description.
+Write `if telegram.RegionLabel == "Colorado"` in workflow code and it becomes the
+polygon case immediately.
+
+### CheckRegion
+
+The name goes in `contract.go` with the others, because it is wire format — the
+string `"CheckRegion"` is written into `ActivityTaskScheduled.ActivityType.Name`
+and looked up in the worker's registry on every replay:
+
+```go
+const (
+	LifecycleWorkflowType = "TFRLifecycleWorkflow"
+	PollerWorkflowType    = "TFRPollerWorkflow"
+
+	PostMessageName       = "PostMessage"
+	FetchAndFilterName    = "FetchAndFilterTFRs"
+	EnsureLifecycleName   = "EnsureLifecycle"
+	ReconcileRemovalsName = "ReconcileRemovals"
+	CheckRegionName       = "CheckRegion"
+)
+```
+
+Then the activity itself, in `internal/activities/activities.go`:
+
+```go
+// CheckRegionInput is one geometry question: does this TFR still reach the
+// configured region?
+//
+// The TFR travels as JSON rather than just its NOTAM id, because the whole
+// point is to test the AMENDED shapes the workflow is holding — not to look
+// the TFR up again and risk testing a third, newer version.
+type CheckRegionInput struct {
+	TFR *faa.TFR `json:"tfr"`
+}
+
+// CheckRegionOutput is the answer, recorded in workflow history.
+type CheckRegionOutput struct {
+	// InRegion is the decision the workflow branches on.
+	InRegion bool `json:"in_region"`
+
+	// Reason is for logs and for reading a past execution with
+	// `temporal workflow show`. Nothing branches on it.
+	Reason string `json:"reason"`
+}
+
+// CheckRegion tests whether a TFR's geometry still overlaps the configured
+// region.
+//
+// This is a pure computation with no I/O, which is exactly why it is tempting
+// to call inline from workflow code. It must not be. The polygon is read from
+// a GeoJSON file at worker start, so it is worker-local mutable state: a
+// redeploy with a different file or buffer would make the same TFR answer
+// differently, and a replaying workflow would take a branch its history says
+// it did not take.
+//
+// Running it here makes the ANSWER durable. It is written to history once, and
+// every later replay reads the recorded value instead of recomputing it.
+func (a *Activities) CheckRegion(ctx context.Context, in CheckRegionInput) (*CheckRegionOutput, error) {
+	// A nil TFR is a programming error upstream, not a geometry result. Saying
+	// "out of region" here would quietly stop tracking a live restriction.
+	if in.TFR == nil {
+		return nil, fmt.Errorf("check region: nil TFR")
+	}
+
+	// state mode filters on the NOTAM's filed state and has no polygon at all
+	// (filter.New permits a nil Region outside front_range mode). Re-checking
+	// geometry would be answering a question this deployment never asked, so
+	// keep tracking.
+	if a.Filter == nil || a.Filter.Region == nil {
+		return &CheckRegionOutput{
+			InRegion: true,
+			Reason:   "no region configured; geometry not checked",
+		}, nil
+	}
+
+	region := a.Filter.Region
+
+	if region.OverlapsTFR(in.TFR) {
+		return &CheckRegionOutput{
+			InRegion: true,
+			Reason:   "still overlaps " + region.Name(),
+		}, nil
+	}
+
+	return &CheckRegionOutput{
+		InRegion: false,
+		Reason:   "amended area no longer reaches " + region.Name(),
+	}, nil
+}
+```
+
+Three decisions in there worth naming.
+
+**`InRegion` is a field, not an error.** You could have returned bare `error` —
+nil for "still in region", non-nil for "out". Don't. Errors in Temporal mean
+*the attempt failed*, and they get retried. A timeout or a panic in the geometry
+code would then be indistinguishable from a real departure, and the workflow
+would post "no longer affects the Front Range" and stop tracking a TFR that is
+still overhead. The **answer** goes in the return struct; **failures** go in
+`error`.
+
+**Nil region returns `true`, not `false`.** Fail-open. In `state` mode there is
+no polygon, by design. A `false` there would make every amendment look like a
+departure and cancel the whole feed on the first sync. The conservative answer
+is "I cannot rule it out, keep going." The `Reason` string is worded to say what
+was *skipped* rather than to claim everything is fine.
+
+**The TFR is passed in, not looked up.** The workflow already holds the amended
+snapshot. If the activity re-fetched from the FAA it would be testing whatever
+is live *now*, possibly a third amendment the workflow has not seen. The input
+is the thing being asked about; the activity supplies only the polygon.
+
+Then register it in `cmd/worker/main.go`:
+
+```go
+	w.RegisterActivityWithOptions(acts.CheckRegion,
+		activity.RegisterOptions{Name: activities.CheckRegionName})
+```
+
+Forgetting that line **compiles fine**. You find out at runtime, on the first
+amendment, with `unable to find activityType=CheckRegion` — and then it retries
+forever. That is the price of resolving activities by string: Part 8 bought you
+redeploy safety with it, and the cost is that the compiler can no longer tell
+you the two halves got out of sync. The same string has to appear in three
+places (the constant, the registration, the `ExecuteActivity` call), and two out
+of three is a runtime failure, not a build failure.
+
+### What actually crosses the boundary
+
+Worth being explicit, because it is the point of the whole part. Only these two
+blobs move:
+
+```
+workflow  ──►  {"tfr": {...shapes, times, notam id...}}
+workflow  ◄──  {"in_region": true, "reason": "still overlaps Front Range"}
+```
+
+No polygon in either direction. Workflow code never sees the region and could
+not name it. The polygon lives in the worker process, and the connection is this
+line in `main.go`:
+
+```go
+w.RegisterActivityWithOptions(acts.CheckRegion, ...)
+```
+
+`acts.CheckRegion` is a **method value** — a function bound to that particular
+`acts`. When Temporal delivers a `CheckRegion` task, it calls that bound method,
+so `a.Filter.Region` is already sitting there, local.
+
+> The question travels, the answer travels, the polygon stays home.
+
+The bug would be dragging the polygon *across* that line — putting `region` on
+`lifecycleState` and calling `OverlapsTFR` from `wait()`. Then the mutable thing
+is on the replayed side, and a deploy changes an answer history already recorded.
+
+### Calling it from wait()
+
+A small helper next to `post` and `postKey`:
+
+```go
+// stillInRegion asks whether a TFR's current shapes overlap the configured
+// region.
+//
+// It is an activity call rather than a direct region.OverlapsTFR, even though
+// the geometry test is a pure function. The polygon is loaded from a GeoJSON
+// file at worker start, so it is worker-local state that a redeploy can change.
+//
+// Going through an activity records the ANSWER in history, so every replay
+// reads the same boolean no matter which polygon the current worker holds.
+func (s *lifecycleState) stillInRegion(tfr *faa.TFR) (bool, error) {
+	// A bounded retry, deliberately unlike s.actx.
+	//
+	// A post is worth retrying indefinitely: Telegram may be down for an hour
+	// and the message still matters when it comes back. A region check is not.
+	// It is a pure computation over data already in hand, so a failure means a
+	// missing registration, a nil TFR, or a bug in the geometry — none of which
+	// heal by waiting. Unlimited retries would turn a bug into a permanently
+	// wedged workflow instead of a logged warning and a TFR still tracked.
+	//
+	// Three attempts still covers the one genuinely transient case: a worker
+	// that died mid-attempt and never reported in.
+	rctx := workflow.WithActivityOptions(s.ctx, workflow.ActivityOptions{
+		StartToCloseTimeout:    30 * time.Second,
+		ScheduleToCloseTimeout: 2 * time.Minute,
+		RetryPolicy: &temporal.RetryPolicy{
+			MaximumAttempts: 3,
+		},
+	})
+
+	in := activities.CheckRegionInput{TFR: tfr}
+
+	future := workflow.ExecuteActivity(rctx, activities.CheckRegionName, in)
+
+	var out activities.CheckRegionOutput
+	if err := future.Get(s.ctx, &out); err != nil {
+		return false, fmt.Errorf("check region: %w", err)
+	}
+
+	s.log.Info("region re-check",
+		"notam_id", s.notamID,
+		"in_region", out.InRegion,
+		"reason", out.Reason)
+
+	return out.InRegion, nil
+}
+```
+
+Note the two contexts, because the asymmetry looks like a mistake and is not.
+`rctx` goes to `ExecuteActivity` because that is the only call that reads
+activity options — it bakes them into the `ScheduleActivityTask` command. Plain
+`s.ctx` goes to `future.Get`, which never looks at options; what it reads from
+its context is **cancellation**. Since `rctx` is derived from `s.ctx` they have
+identical cancellation, so either would work, and `s.ctx` is the plainer way to
+say "block until the workflow itself is cancelled." It matters when the contexts
+genuinely differ: pass `wait()`'s cancellable `timerCtx` to a `Get` and
+`cancelTimer()` would make that `Get` abandon its wait.
+
+> `ExecuteActivity`'s context says how to run it. `Get`'s context says how long
+> you are willing to stand there waiting.
+
+And changing those options is safe for running workflows, for the `RegionLabel`
+reason: it still emits one `ScheduleActivityTask` for `CheckRegion` at the same
+point. The retry policy is an *attribute* of that command, like the input
+payload. Attributes can differ; the sequence cannot.
+
+Then the sync branch of `wait()`:
+
+```go
+	case gotSync:
+		// Everypoll signals every matching TFR, so most arrivals say nothing
+		// new. The fingerprint makes that a string compare instead of walking
+		// nested geometry.
+		if incoming.TFR == nil ||
+			incoming.FingerPrint == "" ||
+			incoming.FingerPrint == s.snapshot.FingerPrint {
+			s.log.Debug("sync carries no change", "notam_id", s.notamID)
+			return waitContinue, nil
+		}
+
+		// A real amendment. Work out what changed BEFORE replacing the
+		// snapshot, because Changes compares against the previous one.
+		changes := incoming.TFR.Changes(s.snapshot.TFR)
+
+		// The amendment may have moved the TFR away from us. Ask BEFORE
+		// announcing a change, so a departure reads as one message rather than
+		// "it changed" followed by "it is gone".
+		//
+		// Below the fingerprint guard on purpose: every poll signals every
+		// matching TFR, so asking above it would buy an activity round-trip
+		// per TFR per poll forever.
+		inRegion, err := s.stillInRegion(incoming.TFR)
+		if err != nil {
+			// No answer available. Keep tracking: the one unrecoverable
+			// mistake is going silent on a restriction that is still there.
+			// The next amendment re-asks.
+			s.log.Error("region re-check failed; continuing to track",
+				"notam_id", s.notamID, "error", err)
+			inRegion = true
+		}
+
+		if !inRegion {
+			outID, err := s.post(telegram.StepOutOfArea,
+				telegram.FormatOutOfArea(incoming.TFR, changes))
+			if err != nil {
+				return waitDone, err
+			}
+
+			s.log.Info("TFR amended out of the region; stopping",
+				"notam_id", s.notamID,
+				"message_id", outID)
+
+			return waitDone, nil
+		}
+
+		s.snapshot = incoming
+		s.amendments++
+
+		updatedID, err := s.post(telegram.StepUpdated,
+			telegram.FormatUpdated(s.snapshot.TFR, changes))
+		if err != nil {
+			return waitContinue, err
+		}
+
+		s.log.Info("TFR amended",
+			"notam_id", s.notamID,
+			"changes", changes,
+			"message_id", updatedID)
+
+		return waitContinue, nil
+```
+
+### Four ordering decisions
+
+Each is a place where the obvious arrangement is wrong.
+
+**1. After the fingerprint guard, not before.** The poller signals every matching
+TFR on every poll — five minutes, a dozen TFRs, forever — and almost all of
+those syncs carry nothing new. Above the guard you buy an activity round-trip
+per TFR per poll: roughly 3,500 pointless executions a day, each a pair of events
+in some workflow's history. History has a size limit, so this is a correctness
+concern and not only a cost one. Below the guard it fires on genuine amendments
+only: a handful a week.
+
+**2. Before posting `StepUpdated`, not after.** A reader decision. The "after"
+arrangement produces two buzzes five seconds apart:
+
+> ✏️ **TFR updated** — area shrank from 12 to 3 NM radius
+> ↩️ **TFR no longer affects the Front Range**
+
+The first asks the reader to take in a detail about a restriction; the second
+tells them it was never theirs to worry about. The shrink was the *mechanism* of
+the departure, not news in its own right. So `FormatOutOfArea` takes `changes`
+and carries the reason itself — one message, no detail lost:
+
+```go
+↩️ TFR no longer affects the Front Range
+NOTAM: 6/5678
+What changed: area shrank from 12 to 3 NM radius
+The amended area no longer reaches the region. This feed will stop tracking it.
+```
+
+`changes` may be empty, so that line is conditional, exactly as in
+`FormatUpdated`.
+
+**3. On error, `inRegion = true` — never `return err`.** Returning the error
+propagates up and **fails the workflow**, which stops tracking a restriction
+that may still be overhead, for the same reason a wrong `false` would. Same
+asymmetry as Part 8's hard/soft split: a failed check costs a slightly stale
+message, a wrong `false` costs silence on a live TFR. One honest consequence —
+after a failed check the fingerprint guard means you will not re-ask until the
+*next* amendment, so a TFR could sit out of area for days, still tracked. That
+is the price of failing in the safe direction, and it is the right price.
+
+**4. State mutation after the branch — clarity, not correctness.** It is
+tempting to present this one as load-bearing. It is not, quite. The departure
+path returns immediately, and even if `s.post` failed there, the workflow task
+fails and replay rebuilds all state from history, so a stray `s.amendments++`
+could not leak. The real reason is readability: the departure path reads entirely
+from `incoming` and mutates nothing, so "we are stopping" and "we are carrying
+on with a new snapshot" stay visibly separate.
+
+### Testing it
+
+The first thing to notice is that **without new tests, this feature appears to
+work and is not exercised at all.** `recorder.register` installs only
+`PostMessage`. Add the region check and the three existing amendment tests still
+pass — the activity lookup fails, `future.Get` returns an error, fail-open
+shrugs, and every assertion holds. The region check is completely non-functional
+and the suite cannot tell.
+
+That is the shadow side of decision 3: failing in the safe direction means
+failing *quietly*, and quiet failure is invisible to tests that only walk the
+happy path. The behaviour is right; the coverage is a lie.
+
+So first the recorder learns to answer:
+
+```go
+type recorder struct {
+	posted []activities.PostMessageInput
+	nextID int64
+
+	// regionAnswer is what the stubbed CheckRegion returns.
+	//
+	// Its zero value is false, like any bool, which would make every amendment
+	// test assert a departure. newRecorder sets it to true instead, so tests
+	// written before this check existed keep their original meaning: an
+	// amendment that stays in the region.
+	regionAnswer bool
+
+	// regionErr, when set, makes CheckRegion fail instead of answering. The
+	// workflow is supposed to keep tracking in that case.
+	regionErr error
+
+	// regionCalls is every TFR the workflow asked about, in order. It lets a
+	// test assert the check happened at all, and that it was asked about the
+	// AMENDED shapes rather than the original ones.
+	regionCalls []*faa.TFR
+}
+
+func newRecorder() *recorder {
+	return &recorder{
+		nextID: 1000,
+
+		// Not the zero value. Fail-open is the workflow's behaviour on an
+		// ERROR; a stub defaulting to false would instead make every existing
+		// amendment test assert a departure.
+		regionAnswer: true,
+	}
+}
+```
+
+and `register` gains a second activity:
+
+```go
+	env.RegisterActivityWithOptions(
+		func(_ context.Context, in activities.CheckRegionInput) (*activities.CheckRegionOutput, error) {
+			// Recorded BEFORE the error check, so a failing check still counts
+			// as "the workflow did ask".
+			r.regionCalls = append(r.regionCalls, in.TFR)
+
+			if r.regionErr != nil {
+				return nil, r.regionErr
+			}
+
+			return &activities.CheckRegionOutput{
+				InRegion: r.regionAnswer,
+				Reason:   "stub",
+			}, nil
+		},
+		activity.RegisterOptions{Name: activities.CheckRegionName})
+```
+
+A test double here has to **behave** on the way in — the workflow branches on
+what it says — as well as **record** on the way out. That is the same shape as
+Part 8's `pollerStub`.
+
+This alone proves nothing; it just means the existing tests now exercise a
+working check that says "still in region" instead of silently falling through
+the error path. Two new tests do the proving.
+
+**`TestWaitSyncAmendedOutOfRegion`** — set `rec.regionAnswer = false`, send an
+amendment, and assert the workflow posts the departure, does **not** post "TFR
+updated", and completes. Use the wildfire fixture, which has no end time: with
+no end timer, the only thing that can finish this workflow is the departure, so
+`IsWorkflowCompleted` means what you want it to mean. Also assert what the check
+was asked about:
+
+```go
+	if got := rec.regionCalls[0].Areas[0].Shapes[0].RadiusNM; got != 3 {
+		t.Errorf("CheckRegion was asked about radius %v, want 3 — "+
+			"it must be handed the amendment, not the original snapshot", got)
+	}
+```
+
+Note what decides the outcome: `rec.regionAnswer`, not the geometry. The radius
+change is only there so the fingerprint differs and the amendment gets past the
+"sync carries no change" guard. The verdict comes from the stubbed activity,
+which is the whole point of this part — the workflow never computes it.
+
+**`TestWaitSyncRegionCheckFailsKeepsTracking`** — set `rec.regionErr`, send an
+amendment, and assert the workflow posts the update as usual, posts no
+departure, does not fail, and is still listening for a removal days later.
+
+And this test is where the bounded retry stops being a footnote. With `s.actx`'s
+unlimited default, a failing `CheckRegion` retries forever: `future.Get` never
+returns, the `if err != nil` branch is never reached, and the test dies on the
+environment's timeout instead of proving anything. **The fail-open code is
+unreachable without a retry cap** — which is not a test problem to work around
+but a real defect, since in production a missing registration would wedge the
+workflow rather than log a warning.
+
+One assertion surprises everybody the first time:
+
+```go
+	// Three, not one: the stub records every ATTEMPT, and stillInRegion caps
+	// retries at three. That makes this assertion do double duty — it also
+	// pins the retry policy down. Remove MaximumAttempts and the activity
+	// retries without limit, which does not fail here, it HANGS until the test
+	// environment's own timeout.
+	if len(rec.regionCalls) != 3 {
+		t.Errorf("CheckRegion attempted %d times, want 3 (the retry cap)",
+			len(rec.regionCalls))
+	}
+```
+
+#### Why both tests are needed
+
+Each catches a bug the other cannot see. The test for whether you need two tests
+is never "do they feel different" — it is "is there a change that breaks one and
+not the other?"
+
+**Bug A** — delete the `if !inRegion` block entirely.
+
+- *Out-of-region test fails.* It made the check say `false` and expected a
+  departure message. None comes.
+- *Fail-open test passes.* It never wanted a departure.
+
+**Bug B** — write the error branch the normal Go way, `return waitContinue, err`
+instead of `inRegion = true`.
+
+- *Fail-open test fails.* The workflow errors out and the removal signal three
+  days later never arrives, because the workflow is already dead.
+- *Out-of-region test passes.* There the check *succeeds*, so `err` is nil and
+  that line never runs.
+
+The asymmetry is what makes the fail-open test the more important one. Bug A is
+loud: the departure message never appears, and the first time a TFR genuinely
+moves away you would notice the channel still talking about it. Bug B is silent.
+It triggers only when the region check fails — a bad byte in the GeoJSON, a
+registration line lost in a refactor. On that day every amended TFR kills its
+own workflow, and the channel simply stops mentioning them. No error, no
+message, nothing.
+
+A useful way to hold the whole idea:
+
+> A blood test comes back negative, you stop the treatment. The machine is
+> broken and gives no result — you do **not** stop the treatment. "No answer" is
+> not an answer, and it is very easy to write code where those become the same
+> thing, because both are "not a yes."
+
+### Check your work
+
+Eleven lifecycle tests should pass. Then verify the lesson rather than taking it
+on trust:
+
+1. **Break it on purpose.** Replace `s.stillInRegion(incoming.TFR)` with a
+   direct `region.OverlapsTFR(...)` — you will need to put a `*geo.Region` on
+   `lifecycleState` to do it, which is itself the warning sign. The tests will
+   still pass, because a single test run never replays with a *different*
+   polygon. That is worth seeing: **the unit tests cannot catch this bug.** Only
+   a replay against history written by a different build can.
+2. **Confirm the activity really runs.** In the test output, look for
+   `ActivityType CheckRegion` and `region re-check ... in_region true reason
+   stub`. If those lines are absent, your workflow is taking the fail-open path
+   and the check is doing nothing.
+3. **Count the calls.** `TestWaitSyncIdenticalFingerprint` must show **no**
+   `CheckRegion` at all. If it does, the check drifted above the fingerprint
+   guard.
+4. **Delete the registration line** in `cmd/worker/main.go` and run the suite.
+   It still passes — the worker registration is not what the tests use. That is
+   the three-places problem from Part 8, and the only protection is remembering
+   that the constant has to appear in all three.
 
 ---
 
