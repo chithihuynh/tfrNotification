@@ -21,21 +21,49 @@ import (
 //
 //	go test -v ./internal/workflows/
 
-// recorder stands in for the PostMessage activity. It keeps every message in
-// order and hands back incrementing ids, so a test can check both the sequence
-// and the reply threading.
+// recorder stands in for the activities a lifecycle workflow calls. It keeps
+// every message in order and hands back incrementing ids, so a test can check
+// both the sequence and the reply threading.
+//
+// It also answers the region check. A test double here has to BEHAVE on the way
+// in — the workflow branches on what it says — as well as RECORD on the way out.
 type recorder struct {
 	posted []activities.PostMessageInput
 	nextID int64
+
+	// regionAnswer is what the stubbed CheckRegion returns.
+	//
+	// Its zero value is false, like any bool, which would make every amendment
+	// test assert a departure. newRecorder sets it to true instead,
+	// so every test written before the check existed keeps its original
+	// meaning: an amendment that stays in the region.
+	regionAnswer bool
+
+	// regionErr, when set, makes CheckRegion fail instead of answering. The
+	// workflow is supposed to keep tracking in that case.
+	regionErr error
+
+	// regionCalls is every TFR the workflow asked about, in order. It lets a
+	// test assert the check happened at all, and that it was asked about the
+	// AMENDED shapes rather than the original ones.
+	regionCalls []*faa.TFR
 }
 
 func newRecorder() *recorder {
-	return &recorder{nextID: 1000}
+	return &recorder{
+		nextID: 1000,
+
+		// Not the zero value. Fail-open is the workflow's behaviour on an
+		// ERROR; a stub defaulting to false would instead make every existing
+		// amendment test assert a departure.
+		regionAnswer: true,
+	}
 }
 
-// register installs the recorder under the same name the workflow asks for.
-// That string is how Temporal resolves activities, not the Go function identity
-// — which is exactly what lets a test substitute this for the real one.
+// register installs the recorder under the same names the workflow asks for.
+// Those strings are how Temporal resolves activities, not the Go function
+// identity — which is exactly what lets a test substitute these for the real
+// ones.
 func (r *recorder) register(env *testsuite.TestWorkflowEnvironment) {
 	env.RegisterActivityWithOptions(
 		func(_ context.Context, in activities.PostMessageInput) (*activities.PostMessageOutput, error) {
@@ -43,7 +71,24 @@ func (r *recorder) register(env *testsuite.TestWorkflowEnvironment) {
 			r.nextID++
 			return &activities.PostMessageOutput{MessageID: r.nextID}, nil
 		},
-		activity.RegisterOptions{Name: "PostMessage"})
+		activity.RegisterOptions{Name: activities.PostMessageName})
+
+	env.RegisterActivityWithOptions(
+		func(_ context.Context, in activities.CheckRegionInput) (*activities.CheckRegionOutput, error) {
+			// Recorded BEFORE the error check, so a failing check still counts
+			// as "the workflow did ask".
+			r.regionCalls = append(r.regionCalls, in.TFR)
+
+			if r.regionErr != nil {
+				return nil, r.regionErr
+			}
+
+			return &activities.CheckRegionOutput{
+				InRegion: r.regionAnswer,
+				Reason:   "stub",
+			}, nil
+		},
+		activity.RegisterOptions{Name: activities.CheckRegionName})
 }
 
 func (r *recorder) count() int {
