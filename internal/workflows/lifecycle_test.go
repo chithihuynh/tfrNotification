@@ -702,6 +702,10 @@ func TestWaitSyncAmendedOutOfRegion(t *testing.T) {
 	if rec.countContaining("TFR ended") != 0 {
 		t.Error("a departed TFR has no end to announce")
 	}
+	if rec.countContaining("What changed") != 1 {
+		t.Error("the departure message should carry the reason; " +
+			"it is the reader's only message about this amendment")
+	}
 
 	// --- it asked about the AMENDED shapes --------------------------------
 
