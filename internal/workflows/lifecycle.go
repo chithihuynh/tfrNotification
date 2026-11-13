@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"go.temporal.io/sdk/log"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
 	"github.com/chithihuynh/tfrNotification/internal/activities"
@@ -452,9 +453,28 @@ func (s *lifecycleState) wait(deadline time.Time) (waitResult, error) {
 // Going through an activity records the ANSWER in history, so every replay
 // reads the same boolean no matter which polygon the current worker holds.
 func (s *lifecycleState) stillInRegion(tfr *faa.TFR) (bool, error) {
+	// A bounded retry, deliberately unlike s.actx.
+	//
+	// A post is worth retrying indefinitely: Telegram may be down for an hour
+	// and the message still matters when it comes back. A region check is not.
+	// It is a pure computation over data already in hand, so a failure means a
+	// missing registration, a nil TFR, or a bug in the geometry — none of which
+	// heal by waiting. Unlimited retries would turn a bug into a permanently
+	// wedged workflow instead of a logged warning and a TFR still tracked.
+	//
+	// Three attempts still covers the one genuinely transient case: a worker
+	// that died mid-attempt and never reported in.
+	rctx := workflow.WithActivityOptions(s.ctx, workflow.ActivityOptions{
+		StartToCloseTimeout:    30 * time.Second,
+		ScheduleToCloseTimeout: 2 * time.Minute,
+		RetryPolicy: &temporal.RetryPolicy{
+			MaximumAttempts: 3,
+		},
+	})
+
 	in := activities.CheckRegionInput{TFR: tfr}
 
-	future := workflow.ExecuteActivity(s.actx, activities.CheckRegionName, in)
+	future := workflow.ExecuteActivity(rctx, activities.CheckRegionName, in)
 
 	var out activities.CheckRegionOutput
 	if err := future.Get(s.ctx, &out); err != nil {
