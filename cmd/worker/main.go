@@ -106,6 +106,8 @@ func run() error {
 		activity.RegisterOptions{Name: activities.EnsureLifecycleName})
 	w.RegisterActivityWithOptions(acts.ReconcileRemovals,
 		activity.RegisterOptions{Name: activities.ReconcileRemovalsName})
+	w.RegisterActivityWithOptions(acts.CheckRegion,
+		activity.RegisterOptions{Name: activities.CheckRegionName})
 
 	log.Info("worker starting",
 		"task_queue", cfg.TemporalTaskQueue,

@@ -8,6 +8,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 
 	"github.com/chithihuynh/tfrNotification/internal/activities"
+	"github.com/chithihuynh/tfrNotification/internal/faa"
 	"github.com/chithihuynh/tfrNotification/internal/telegram"
 )
 
@@ -377,6 +378,37 @@ func (s *lifecycleState) wait(deadline time.Time) (waitResult, error) {
 		// #NOTE: changes is computed before s.snapshot = incoming. Changes(prev) diffs against the old TFR. Swap those two lines and it would diff the new TFR against itself and report nothing changed.
 		changes := incoming.TFR.Changes(s.snapshot.TFR)
 
+		// The amendment may have moved the TFR away from us. Ask BEFORE
+		// announcing a change, so a departure reads as one message rather than
+		// "it changed" followed by "it is gone".
+		//
+		// Below the fingerprint guard on purpose: every poll signals every
+		// matching TFR, so asking above it would buy an activity round-trip
+		// per TFR per poll forever.
+		inRegion, err := s.stillInRegion(incoming.TFR)
+		if err != nil {
+			// No answer available. Keep tracking: the one unrecoverable
+			// mistake is going silent on a restriction that is still there.
+			// The next amendment re-asks.
+			s.log.Error("region re-check failed; continuing to track",
+				"notam_id", s.notamID, "error", err)
+			inRegion = true
+		}
+
+		if !inRegion {
+			outID, err := s.post(telegram.StepOutOfArea,
+				telegram.FormatOutOfArea(incoming.TFR))
+			if err != nil {
+				return waitDone, err
+			}
+
+			s.log.Info("TFR amended out of the region; stopping",
+				"notam_id", s.notamID,
+				"message_id", outID)
+
+			return waitDone, nil
+		}
+
 		s.snapshot = incoming
 		s.amendments++
 
@@ -404,4 +436,35 @@ func (s *lifecycleState) wait(deadline time.Time) (waitResult, error) {
 		return waitContinue, nil
 	}
 
+}
+
+// Helper functions
+// ----------------
+// stillInRegion asks whether a TFR's current shapes overlap the configured
+// region.
+//
+// It is an activity call rather than a direct region.OverlapsTFR, even though
+// the geometry test is a pure function. The polygon is loaded from a GeoJSON
+// file at worker start, so it is worker-local state that a redeploy can change.
+// Answering inline would let a replay compute a different answer than the
+// original execution and take a branch history says it did not take.
+//
+// Going through an activity records the ANSWER in history, so every replay
+// reads the same boolean no matter which polygon the current worker holds.
+func (s *lifecycleState) stillInRegion(tfr *faa.TFR) (bool, error) {
+	in := activities.CheckRegionInput{TFR: tfr}
+
+	future := workflow.ExecuteActivity(s.actx, activities.CheckRegionName, in)
+
+	var out activities.CheckRegionOutput
+	if err := future.Get(s.ctx, &out); err != nil {
+		return false, fmt.Errorf("check region: %w", err)
+	}
+
+	s.log.Info("region re-check",
+		"notam_id", s.notamID,
+		"in_region", out.InRegion,
+		"reason", out.Reason)
+
+	return out.InRegion, nil
 }

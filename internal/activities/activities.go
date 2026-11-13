@@ -107,3 +107,70 @@ func (a *Activities) FetchAndFilterTFRs(ctx context.Context) (*FetchAndFilterOut
 
 	return out, nil
 }
+
+// --- CheckRegion ----------------------------------------------------------
+
+// CheckRegionInput is one geometry question: does this TFR still reach the
+// configured region?
+//
+// The TFR travels as JSON rather than just its NOTAM id, because the whole
+// point is to test the AMENDED shapes the workflow is holding — not to look
+// the TFR up again and risk testing a third, newer version.
+type CheckRegionInput struct {
+	TFR *faa.TFR `json:"tfr"`
+}
+
+// CheckRegionOutput is the answer, recorded in workflow history.
+type CheckRegionOutput struct {
+	// InRegion is the decision the workflow branches on.
+	InRegion bool `json:"in_region"`
+
+	// Reason is for logs and for reading a past execution with
+	// `temporal workflow show`. Nothing branches on it.
+	Reason string `json:"reason"`
+}
+
+// CheckRegion tests whether a TFR's geometry still overlaps the configured
+// region.
+//
+// This is a pure computation with no I/O, which is exactly why it is tempting
+// to call inline from workflow code. It must not be. The polygon is read from
+// a GeoJSON file at worker start, so it is worker-local mutable state: a
+// redeploy with a different file or buffer would make the same TFR answer
+// differently, and a replaying workflow would take a branch its history says
+// it did not take.
+//
+// Running it here makes the ANSWER durable. It is written to history once, and
+// every later replay reads the recorded value instead of recomputing it.
+func (a *Activities) CheckRegion(ctx context.Context, in CheckRegionInput) (*CheckRegionOutput, error) {
+	// A nil TFR is a programming error upstream, not a geometry result. Saying
+	// "out of region" here would quietly stop tracking a live restriction.
+	if in.TFR == nil {
+		return nil, fmt.Errorf("check region: nil TFR")
+	}
+
+	// state mode filters on the NOTAM's filed state and has no polygon at all
+	// (filter.New permits a nil Region outside front_range mode). Re-checking
+	// geometry would be answering a question this deployment never asked, so
+	// keep tracking.
+	if a.Filter == nil || a.Filter.Region == nil {
+		return &CheckRegionOutput{
+			InRegion: true,
+			Reason:   "no region configured; geometry not checked",
+		}, nil
+	}
+
+	region := a.Filter.Region
+
+	if region.OverlapsTFR(in.TFR) {
+		return &CheckRegionOutput{
+			InRegion: true,
+			Reason:   "still overlaps " + region.Name(),
+		}, nil
+	}
+
+	return &CheckRegionOutput{
+		InRegion: false,
+		Reason:   "amended area no longer reaches " + region.Name(),
+	}, nil
+}

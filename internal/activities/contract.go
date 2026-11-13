@@ -17,6 +17,7 @@ const (
 	FetchAndFilterName    = "FetchAndFilterTFRs"
 	EnsureLifecycleName   = "EnsureLifecycle"
 	ReconcileRemovalsName = "ReconcileRemovals"
+	CheckRegionName       = "CheckRegion"
 )
 
 // Signal names, also wire format.
