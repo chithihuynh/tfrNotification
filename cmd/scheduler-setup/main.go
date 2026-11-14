@@ -192,3 +192,45 @@ func createOrUpdate(ctx context.Context, c client.Client, cfg *config.Config, lo
 
 	return nil
 }
+
+// triggerSchedule runs one poll immediately, without waiting for the next
+// firing and without shifting the cadence — the schedule's own timing is
+// untouched.
+func triggerSchedule(ctx context.Context, handle client.ScheduleHandle, log *slog.Logger) error {
+	err := handle.Trigger(ctx, client.ScheduleTriggerOptions{
+		// ALLOW_ALL, deliberately NOT the schedule's own SKIP.
+		//
+		// A manual trigger is a person at a terminal asking for a poll now.
+		// Honouring SKIP would mean the command silently does nothing whenever
+		// a scheduled poll happens to be running, which reads as "the tool is
+		// broken" rather than "the tool politely declined".
+		Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL,
+	})
+	if err != nil {
+		return fmt.Errorf("trigger schedule %s: %w", activities.PollerScheduleID, err)
+	}
+
+	log.Info("poll triggered",
+		"schedule_id", activities.PollerScheduleID,
+		"note", "watch the worker log, or `temporal workflow list`")
+
+	return nil
+}
+
+// deleteSchedule removes the schedule.
+//
+// This stops future polls. It does NOT touch anything already running: not the
+// poll in flight, and not the lifecycle workflows previous polls started. Those
+// keep waiting on their own timers, and simply stop receiving sync and removal
+// signals.
+func deleteSchedule(ctx context.Context, handle client.ScheduleHandle, log *slog.Logger) error {
+	if err := handle.Delete(ctx); err != nil {
+		return fmt.Errorf("delete schedule %s: %w", activities.PollerScheduleID, err)
+	}
+
+	log.Warn("schedule deleted; nothing will poll until it is recreated",
+		"schedule_id", activities.PollerScheduleID,
+		"note", "existing lifecycle workflows keep running, unsignalled")
+
+	return nil
+}
