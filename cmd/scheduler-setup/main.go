@@ -8,13 +8,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"time"
 
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 
 	"github.com/chithihuynh/tfrNotification/internal/activities"
 	"github.com/chithihuynh/tfrNotification/internal/config"
@@ -136,14 +139,55 @@ func createOrUpdate(ctx context.Context, c client.Client, cfg *config.Config, lo
 	}
 
 	_, err := c.ScheduleClient().Create(ctx, opts)
-	if err != nil {
+	if err == nil {
+		log.Info("schedule created",
+			"schedule_id", activities.PollerScheduleID,
+			"interval", cfg.PollInterval,
+			"task_queue", cfg.TemporalTaskQueue)
+		return nil
+	}
+
+	// Anything other than "one is already registered" is a real failure.
+	if !errors.Is(err, temporal.ErrScheduleAlreadyRunning) {
 		return fmt.Errorf("create schedule %s: %w", activities.PollerScheduleID, err)
 	}
 
-	log.Info("schedule created",
+	// It exists. Bring it in line with the current config rather than failing,
+	// so `make schedule` is safe to re-run after changing POLL_INTERVAL.
+	handle := c.ScheduleClient().GetHandle(ctx, activities.PollerScheduleID)
+
+	err = handle.Update(ctx, client.ScheduleUpdateOptions{
+		// DoUpdate is read-modify-write, run by the SDK against the schedule's
+		// current state. The server rejects the write if the schedule changed
+		// underneath, so two operators running this at once cannot interleave.
+		DoUpdate: func(in client.ScheduleUpdateInput) (*client.ScheduleUpdate, error) {
+			// Start from what is actually on the server, so anything this tool
+			// does not manage is carried across untouched.
+			sched := in.Description.Schedule
+
+			sched.Spec = &opts.Spec
+			sched.Action = opts.Action
+
+			if sched.Policy == nil {
+				sched.Policy = &client.SchedulePolicies{}
+			}
+			sched.Policy.Overlap = opts.Overlap
+			sched.Policy.CatchupWindow = opts.CatchupWindow
+
+			// Deliberately NOT touching sched.State.Paused. If an operator
+			// paused this schedule during an FAA outage, re-running
+			// `make schedule` must not quietly start it polling again.
+
+			return &client.ScheduleUpdate{Schedule: &sched}, nil
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("update schedule %s: %w", activities.PollerScheduleID, err)
+	}
+
+	log.Info("schedule updated",
 		"schedule_id", activities.PollerScheduleID,
 		"interval", cfg.PollInterval,
-		"jitter", 30*time.Second,
 		"task_queue", cfg.TemporalTaskQueue)
 
 	return nil
