@@ -2,8 +2,18 @@
 
 # Load .env if present, so `make run-worker` picks up the credentials the README
 # tells you to put there. Go does not read .env on its own, and docker-compose's
-# env_file only covers the container. Variables already set in the environment
-# win, so `FILTER_MODE=state make dry-run` still overrides the file.
+# env_file only covers the container.
+#
+# Note the precedence, because it is the opposite of what you would guess. An
+# `include`d file is a set of MAKEFILE assignments, and those beat the
+# environment. So `POLL_INTERVAL=10m make schedule` is silently ignored for any
+# variable .env also sets; `FILTER_MODE=state make dry-run` works only because
+# .env happens not to set FILTER_MODE.
+#
+# To override something .env defines, pass it as a make command-line variable,
+# which is higher precedence than both:
+#
+#	make schedule POLL_INTERVAL=10m
 ifneq (,$(wildcard .env))
 include .env
 export

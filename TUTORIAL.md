@@ -106,7 +106,15 @@ to know where you are.
 
 **Make it production-shaped**
 
-- [ ] [Part 10 — Schedules](#part-10--schedules)
+- [x] [Part 10 — Schedules](#part-10--schedules)
+  - [Why not a loop](#why-not-a-loop)
+  - [The ids](#the-ids)
+  - [cmd/scheduler-setup](#cmdscheduler-setup)
+  - [Creating the schedule](#creating-the-schedule)
+  - [Create-or-update](#create-or-update)
+  - [Trigger and delete](#trigger-and-delete)
+  - [Run it for real](#run-it-for-real-1)
+  - [Check your work](#check-your-work-5)
 - [ ] [Part 11 — ContinueAsNew](#part-11--continueasnew)
   - [The counter bug](#the-counter-bug)
 - [ ] [Part 12 — Testing, and time travel](#part-12--testing-and-time-travel)
@@ -4940,38 +4948,728 @@ on trust:
 
 ## Part 10 — Schedules
 
-Do not write a `for { sleep(5m) }` poller. Use a Schedule: the cadence becomes
-operator-visible and adjustable without a deploy, and each run is independently
-retryable.
+The poller from Part 8 runs once and stops. Something has to make it run every
+five minutes, and the obvious answer is wrong.
+
+### Why not a loop
 
 ```go
-_, err = c.ScheduleClient().Create(ctx, client.ScheduleOptions{
-    ID: "tfr-poller-schedule",
-    Spec: client.ScheduleSpec{
-        Intervals: []client.ScheduleIntervalSpec{{Every: cfg.PollInterval}},
-        Jitter:    30 * time.Second,
-    },
-    Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_SKIP,
-    Action: &client.ScheduleWorkflowAction{
-        ID:        "tfr-poll",
-        Workflow:  PollerWorkflowType,
-        TaskQueue: cfg.TemporalTaskQueue,
-        Args:      []any{activities.PollerInput{...}},
-    },
-})
+// don't
+func TFRPollerWorkflow(ctx workflow.Context) error {
+	for {
+		// ... fetch, ensure, reconcile ...
+		workflow.Sleep(ctx, 5*time.Minute)
+	}
+}
 ```
 
-`SKIP` means a slow poll delays the next rather than running two concurrently —
-which would double-fetch the FAA list. `Jitter` keeps you off the exact minute
-boundary that every other five-minute cron on earth fires at.
+This polls. Four things are wrong with it.
 
-Build this as `cmd/scheduler-setup`. **Do not make it require a Telegram token** —
-it only talks to Temporal. I made that mistake; the fix was splitting credential
-validation out of `config.Load` into `cfg.RequireTelegram()`, called only by the
-worker. A setup tool that demands unrelated credentials is an obstacle.
+**1. The history grows forever.** Every iteration appends events to one
+execution: a timer started, a timer fired, four activities scheduled, four
+completed, a handful of workflow tasks. Call it a dozen events per poll,
+conservatively.
 
-Handle "already exists" by updating rather than failing, so re-running after a
-config change is safe.
+Temporal's default limits are roughly 10,000 events to warn and **50,000 to
+terminate** — and 10 MB / 50 MB on size. So:
+
+```
+12 events × 288 polls/day = ~3,500 events/day
+50,000 ÷ 3,500            ≈ 14 days
+```
+
+**The loop version of your poller dies in about two weeks.** Not from a bug —
+from working correctly for a fortnight. It passes every test, demos perfectly,
+and fails on a Tuesday. There is a fix for that *inside* a loop, and it is
+Part 11's `ContinueAsNew`; a Schedule sidesteps it entirely, because each poll
+is its own short execution that completes and is eventually cleaned up.
+
+**2. The cadence is baked into a deploy.** `5*time.Minute` is compiled into the
+worker binary. Changing it means edit, build, deploy, restart — for something
+that is not really code at all, but an operational knob like a log level. Worse,
+by Part 9's rule it is a *dangerous* change: a timer duration is part of the
+command, not an attribute of it, so a running poller with `TimerStarted (300s)`
+in its history replaying against code that wants 600s fails with a
+non-determinism error.
+
+**3. One bad poll poisons the run.** In a loop, a hard failure — the FAA
+returning 503 past its retry budget — fails the whole workflow and everything
+after it stops. With a Schedule, each firing is an independent execution, so
+today's failure has no bearing on the one in five minutes. Part 8's `return nil,
+err` on a failed fetch is only reasonable *because* it throws away one poll.
+
+**4. You cannot see or steer it.** A loop is opaque. Nobody can ask when it next
+runs, skip the next one, pause it during a maintenance window, or re-run last
+Tuesday's.
+
+#### The night watchman and the alarm clock
+
+A **loop** is one watchman who never goes home. He checks the building, sits for
+five minutes, checks again, forever — and he must write everything down in a
+notebook he is never allowed to replace. Page by page it gets heavier until he
+collapses.
+
+A **Schedule** is an alarm clock on the wall. Every five minutes it rings, a
+fresh watchman walks in, does one round, writes a short note, and leaves.
+
+| | One watchman, never leaves | Alarm clock + fresh watchman |
+|---|---|---|
+| The notebook | grows until he collapses | each writes a short note and goes |
+| "every five minutes" | written on *his hand* — retrain him to change it | set on *the clock* — turn the dial |
+| He breaks his leg | nobody is watching any more | next one arrives in five minutes |
+| "When's the next round?" | ask him, if he's not busy | look at the clock |
+
+The notebook is event history. "Collapses" is literal: the server terminates the
+workflow.
+
+#### The one thing a Schedule costs you
+
+The single watchman could remember things. A fresh watchman every five minutes
+remembers nothing.
+
+That is why `TFRPollerWorkflow` takes no arguments, and why its doc comment says
+*"the set of running lifecycle workflows is the only state that carries across
+polls."* It is also why Part 8's `ReconcileRemovals` reconstructs the expected
+set forward from `LifecycleWorkflowID` and lists running workflows, rather than
+diffing against a remembered list.
+
+The statelessness is not a limitation you work around. The poller was designed
+for it two parts ago.
+
+### The ids
+
+In `contract.go`, beside the others:
+
+```go
+// Schedule and poll identities.
+//
+// The schedule id is not written into workflow history, but it is the handle
+// every operator command uses — `temporal schedule describe --schedule-id
+// tfr-poller-schedule` — so it is just as much a name you cannot change
+// casually. PollerWorkflowID is wire format in the usual sense: it lands in
+// WorkflowExecutionStarted.
+const (
+	PollerScheduleID = "tfr-poller-schedule"
+	PollerWorkflowID = "tfr-poll"
+)
+```
+
+**Temporal appends the firing time to the action's workflow id.** You set
+`tfr-poll`; the executions come out as:
+
+```
+tfr-poll-2026-11-14T00:45:00Z   ← scheduled, round boundary
+tfr-poll-2026-11-14T00:49:36Z   ← manually triggered, the real moment
+```
+
+Uniqueness per firing is free, so `WorkflowIDReusePolicy` never comes up here —
+the opposite of `EnsureLifecycle` in Part 8, where reusing one stable id per TFR
+was the entire point.
+
+Note the suffix uses the **nominal** time, not the jittered actual start. Ids
+stay predictable even with jitter on. And a triggered run carries real seconds,
+so manual and scheduled runs can never collide.
+
+### cmd/scheduler-setup
+
+```go
+// Command scheduler-setup creates, updates, triggers or deletes the Temporal
+// Schedule that drives the TFR poller.
+//
+// It talks only to Temporal. It deliberately does NOT call
+// cfg.RequireTelegram(): a tool whose entire job is registering a cron entry
+// has no business refusing to run because a bot token is missing.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"time"
+
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
+
+	"github.com/chithihuynh/tfrNotification/internal/activities"
+	"github.com/chithihuynh/tfrNotification/internal/config"
+)
+
+// main does nothing but report failure. The real work is in run(), because
+// os.Exit skips deferred calls — including the c.Close() below.
+func main() {
+	if err := run(); err != nil {
+		slog.Error("scheduler-setup failed", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	// One flag per Makefile target: `make schedule` (neither flag),
+	// `make schedule-trigger`, `make schedule-delete`.
+	trigger := flag.Bool("trigger", false,
+		"run one poll immediately, outside the normal cadence")
+	del := flag.Bool("delete", false,
+		"delete the schedule (running polls are unaffected)")
+	flag.Parse()
+
+	if *trigger && *del {
+		return fmt.Errorf("-trigger and -delete are mutually exclusive")
+	}
+
+	cfg, warnings, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	slog.SetDefault(log)
+	for _, w := range warnings {
+		log.Warn(w)
+	}
+
+	// No cfg.RequireTelegram() call. That is the point of the split.
+
+	c, err := client.Dial(client.Options{
+		HostPort:  cfg.TemporalHostPort,
+		Namespace: cfg.TemporalNamespace,
+	})
+	if err != nil {
+		return fmt.Errorf("dial temporal at %s: %w", cfg.TemporalHostPort, err)
+	}
+	defer c.Close()
+
+	ctx := context.Background()
+
+	// GetHandle does not call the server and does not check that the schedule
+	// exists. It is just a typed reference; the operations on it are what fail
+	// if there is nothing there.
+	handle := c.ScheduleClient().GetHandle(ctx, activities.PollerScheduleID)
+
+	switch {
+	case *del:
+		return deleteSchedule(ctx, handle, log)
+	case *trigger:
+		return triggerSchedule(ctx, handle, log)
+	default:
+		return createOrUpdate(ctx, c, cfg, log)
+	}
+}
+```
+
+#### Three things you can do to a clock
+
+`createOrUpdate` — **put the clock up, or turn the dial.** If there is no clock,
+hang one. If there is, do not throw it away and hang a new one; turn the dial to
+the new interval. One function because from your side it is one intention: *make
+the wall match what I want.*
+
+`triggerSchedule` — **press the test button.** A watchman walks in right now.
+The clock's own timing does not move.
+
+`deleteSchedule` — **take the clock off the wall.** No more rings. Everyone
+already inside stays inside.
+
+| You type | Function | Risk if wrong |
+|---|---|---|
+| `make schedule` | `createOrUpdate` | low — idempotent |
+| `make schedule-trigger` | `triggerSchedule` | low — one extra poll |
+| `make schedule-delete` | `deleteSchedule` | **high** — polling stops silently |
+
+Three commands rather than one with flags, so the dangerous one is a different
+word you have to type on purpose.
+
+#### Why no Telegram token
+
+`config.Load` must not validate credentials that this binary never uses.
+[`RequireTelegram`](internal/config/config.go) exists for exactly that:
+
+```go
+// RequireTelegram checks the credentials needed to actually post.
+//
+// This is deliberately separate from Load: not every binary posts. The
+// scheduler-setup command only talks to Temporal, and demanding a bot token
+// before it will create a schedule would be a pointless obstacle. The worker
+// calls this; the scheduler does not.
+```
+
+The general rule: **validate a credential where it is used, not where config is
+loaded.** A single `Load` that checks everything looks tidy and makes every
+binary in the repo depend on every secret. Then an ops task that should be
+`make schedule` becomes "first, find the bot token."
+
+Note that the doc comment is only true if the worker actually calls it. Add it
+to `cmd/worker/main.go`, right after the warnings loop, or the worker starts
+happily with an empty token and fails on its first message instead of at
+startup:
+
+```go
+	if err := cfg.RequireTelegram(); err != nil {
+		return err
+	}
+```
+
+### Creating the schedule
+
+```go
+func createOrUpdate(ctx context.Context, c client.Client, cfg *config.Config, log *slog.Logger) error {
+	opts := client.ScheduleOptions{
+		ID: activities.PollerScheduleID,
+
+		Spec: client.ScheduleSpec{
+			// Fire every POLL_INTERVAL. An interval spec is counted from the
+			// Unix epoch, not from whenever this command ran, so re-registering
+			// the schedule does not shift the cadence.
+			Intervals: []client.ScheduleIntervalSpec{
+				{Every: cfg.PollInterval},
+			},
+
+			// Spread each firing randomly across this window. Without it a
+			// five-minute schedule fires exactly at :00, :05, :10 — the same
+			// instant as every other five-minute cron on the internet,
+			// including whatever else is pulling the FAA list.
+			Jitter: 30 * time.Second,
+		},
+
+		// A slow poll delays the next one instead of running alongside it.
+		Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_SKIP,
+
+		// If the whole fleet was down when firings were due, do not try to make
+		// up more than a minute's worth on the way back.
+		//
+		// A catchup firing does not replay old data — it runs the poller, which
+		// fetches the FAA list as it is NOW. So 72 missed firings would be 72
+		// IDENTICAL polls in rapid succession, hammering an unauthenticated
+		// endpoint to learn exactly what the first one learned.
+		//
+		// Nothing is lost by dropping them. The poller is stateless and
+		// reconstructive: one fresh poll ensures a lifecycle for everything on
+		// the current list and reconciles everything that has gone, however
+		// long the outage was.
+		CatchupWindow: time.Minute,
+
+		Action: &client.ScheduleWorkflowAction{
+			ID:        activities.PollerWorkflowID,
+			Workflow:  activities.PollerWorkflowType,
+			TaskQueue: cfg.TemporalTaskQueue,
+
+			// No Args. TFRPollerWorkflow takes only a workflow.Context — each
+			// firing is a fresh execution with nothing handed to it.
+
+			// A poll that cannot finish inside its own cadence is not worth
+			// finishing. Without this, one wedged poll would block every future
+			// firing forever, because SKIP politely waits for it.
+			WorkflowExecutionTimeout: cfg.PollInterval,
+		},
+	}
+```
+
+`enumspb` is the conventional alias for `go.temporal.io/api/enums/v1`. Overlap
+policies are protobuf enums from the API package rather than Go constants in the
+SDK, which is why they are `SCREAMING_SNAKE_CASE` in otherwise idiomatic Go.
+
+#### The four knobs
+
+**`Overlap: SKIP`** is the important one, and the default is the dangerous one:
+
+| Policy | When a poll is still running |
+|---|---|
+| `SKIP` | the new firing is dropped |
+| `BUFFER_ONE` | one firing is held and runs after |
+| `CANCEL_OTHER` | the running poll is cancelled, the new one starts |
+| `ALLOW_ALL` | both run concurrently |
+
+`ALLOW_ALL` is what you get by thinking of a Schedule as "just a cron." Two
+concurrent polls double-fetch the FAA list and both `SignalWithStartWorkflow`
+the same lifecycle workflows — survivable, because Part 8 made that idempotent,
+but pure waste against an unauthenticated public endpoint.
+
+**`Jitter`** is politeness and self-interest at once. Note what it does *not*
+do: it cannot stop your own polls colliding, because you only have one poller.
+That is `SKIP`'s job. Jitter is about the far end — cron schedules cluster on
+round numbers, so at 13:05:00 the FAA gets a crowd and at 13:05:30 it is quiet.
+Landing somewhere random in a 30-second window means you are less likely to be
+queued behind everyone else, and you contribute less to the spike you would
+otherwise suffer from. For a single poller the benefit is real but small; it
+becomes load-bearing when *you* are the one with a thousand schedules.
+
+**`CatchupWindow`** answers "the fleet was down six hours; now what?" — see the
+comment above. Dropping the backlog loses nothing. (A TFR that appeared *and*
+disappeared entirely inside the outage is never announced, but no catchup
+setting helps that: catchup firings fetch current data too, and that TFR is not
+on the current list.)
+
+**`WorkflowExecutionTimeout`** is the subtle one, and a genuine tension rather
+than an obvious setting. `SKIP` means a long poll *delays* the next. Consider
+the worst case with the Part 8 poller: twelve matching TFRs, every
+`EnsureLifecycle` failing, each burning its full two-minute
+`ScheduleToCloseTimeout`, sequentially in the loop.
+
+```
+12 × 2 minutes = 24 minutes
+```
+
+One poll occupying nearly five firings' worth of time. With the timeout it is
+terminated at five minutes and the next firing runs with fresh data instead. The
+cost is that a legitimately slow poll gets killed mid-way — acceptable, because
+the lifecycles it already ensured are durable and the next poll re-ensures the
+rest. But it is a decision, and it is why you may one day see a poller
+`WORKFLOW_EXECUTION_TIMED_OUT` rather than failed.
+
+In anger, the counter to watch is `ActionCounts.SkippedOverlap`. If it starts
+climbing, polls are running past their cadence and this timeout is about to
+start firing.
+
+### Create-or-update
+
+```go
+	_, err := c.ScheduleClient().Create(ctx, opts)
+	if err == nil {
+		log.Info("schedule created",
+			"schedule_id", activities.PollerScheduleID,
+			// .String(), because slog's JSON handler encodes a time.Duration
+			// as raw nanoseconds: 300000000000 rather than "5m0s".
+			"interval", cfg.PollInterval.String(),
+			"task_queue", cfg.TemporalTaskQueue)
+		return nil
+	}
+
+	// Anything other than "one is already registered" is a real failure.
+	if !errors.Is(err, temporal.ErrScheduleAlreadyRunning) {
+		return fmt.Errorf("create schedule %s: %w", activities.PollerScheduleID, err)
+	}
+
+	// It exists. Bring it in line with the current config rather than failing,
+	// so `make schedule` is safe to re-run after changing POLL_INTERVAL.
+	handle := c.ScheduleClient().GetHandle(ctx, activities.PollerScheduleID)
+
+	err = handle.Update(ctx, client.ScheduleUpdateOptions{
+		// DoUpdate is read-modify-write, run by the SDK against the schedule's
+		// current state. The server rejects the write if the schedule changed
+		// underneath, so two operators running this at once cannot interleave.
+		DoUpdate: func(in client.ScheduleUpdateInput) (*client.ScheduleUpdate, error) {
+			// Start from what is actually on the server, so anything this tool
+			// does not manage is carried across untouched.
+			sched := in.Description.Schedule
+
+			sched.Spec = &opts.Spec
+			sched.Action = opts.Action
+
+			if sched.Policy == nil {
+				sched.Policy = &client.SchedulePolicies{}
+			}
+			sched.Policy.Overlap = opts.Overlap
+			sched.Policy.CatchupWindow = opts.CatchupWindow
+
+			// Deliberately NOT touching sched.State.Paused. If an operator
+			// paused this schedule during an FAA outage, re-running
+			// `make schedule` must not quietly start it polling again.
+
+			return &client.ScheduleUpdate{Schedule: &sched}, nil
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("update schedule %s: %w", activities.PollerScheduleID, err)
+	}
+
+	log.Info("schedule updated",
+		"schedule_id", activities.PollerScheduleID,
+		"interval", cfg.PollInterval.String(),
+		"task_queue", cfg.TemporalTaskQueue)
+
+	return nil
+}
+```
+
+#### Try, then handle the error — not look, then decide
+
+The obvious way to write this is wrong in a way you have already met:
+
+```go
+// don't
+desc, err := handle.Describe(ctx)
+if err != nil {
+	c.ScheduleClient().Create(ctx, opts)   // probably doesn't exist
+} else {
+	handle.Update(ctx, ...)
+}
+```
+
+That is **check-then-act** — the same shape `SignalWithStartWorkflow` replaced in
+Part 8. Between your `Describe` and your `Create`, someone else can create the
+schedule, so you need the error handling anyway, and the `Describe` bought you
+nothing but a round trip and a wrong mental model.
+
+The server is the only thing that can answer "does this id exist" *and act on the
+answer* in one step. So ask it to create, and read its answer.
+
+Which makes `ErrScheduleAlreadyRunning` a normal control-flow value here, not an
+error condition.
+
+#### Three details
+
+**`errors.Is`, not `==`.** The SDK may wrap the sentinel.
+
+**It lives in `temporal`, not `client`.** This one will cost you a confused
+minute: `client` holds connection and options types, `temporal` holds errors and
+retry policy. `temporal.ErrScheduleAlreadyRunning`, same package you already
+import for `temporal.RetryPolicy`.
+
+**Start from `in.Description.Schedule`.** `DoUpdate` hands you current server
+state and you return the new state. Build a `Schedule{}` from scratch and you
+silently blank every field this tool does not set — notes, search attributes,
+remaining-action limits. Copy, then overwrite the three things you own.
+
+**`Paused` is left alone, on purpose.** This is the one that bites in
+production. An operator pauses the schedule because the FAA is returning 503s and
+the logs are unreadable. Someone later runs `make schedule` after bumping
+`POLL_INTERVAL`. If the update reset `Paused`, polling silently resumes in the
+middle of whatever caused the pause, and nobody connects the two.
+
+And `--reason` is stored in the schedule's *notes* field — `sched.State.Note` —
+so `State` holds both the pause flag and the explanation of why. Clobbering it
+loses the record along with the pause.
+
+The rule: **a setup tool reconciles configuration, not operational state.**
+Interval, overlap, task queue are config. Paused, and why, belong to whoever is
+on call.
+
+(There is also `client.ErrSkipScheduleUpdate`: return it from `DoUpdate` and the
+SDK abandons the write. Useful if you wanted to compare and only write on a real
+difference; not worth it here, since an identical update is harmless.)
+
+### Trigger and delete
+
+```go
+// triggerSchedule runs one poll immediately, without waiting for the next
+// firing and without shifting the cadence — the schedule's own timing is
+// untouched.
+func triggerSchedule(ctx context.Context, handle client.ScheduleHandle, log *slog.Logger) error {
+	err := handle.Trigger(ctx, client.ScheduleTriggerOptions{
+		// ALLOW_ALL, deliberately NOT the schedule's own SKIP.
+		//
+		// A manual trigger is a person at a terminal asking for a poll now.
+		// Honouring SKIP would mean the command silently does nothing whenever
+		// a scheduled poll happens to be running, which reads as "the tool is
+		// broken" rather than "the tool politely declined".
+		Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL,
+	})
+	if err != nil {
+		return fmt.Errorf("trigger schedule %s: %w", activities.PollerScheduleID, err)
+	}
+
+	log.Info("poll triggered",
+		"schedule_id", activities.PollerScheduleID,
+		"note", "watch the worker log, or `temporal workflow list`")
+
+	return nil
+}
+
+// deleteSchedule removes the schedule.
+//
+// This stops future polls. It does NOT touch anything already running: not the
+// poll in flight, and not the lifecycle workflows previous polls started. Those
+// keep waiting on their own timers, and simply stop receiving sync and removal
+// signals.
+func deleteSchedule(ctx context.Context, handle client.ScheduleHandle, log *slog.Logger) error {
+	if err := handle.Delete(ctx); err != nil {
+		return fmt.Errorf("delete schedule %s: %w", activities.PollerScheduleID, err)
+	}
+
+	log.Warn("schedule deleted; nothing will poll until it is recreated",
+		"schedule_id", activities.PollerScheduleID,
+		"note", "existing lifecycle workflows keep running, unsignalled")
+
+	return nil
+}
+```
+
+The trigger's overlap policy goes the *opposite* way from the schedule's, and
+that is the judgement call in this piece. Automated firings should defer: nobody
+is watching and a dropped firing costs five minutes. A manual trigger is the
+reverse — somebody is watching, and a silent no-op is worse than a redundant
+poll. The cost is one genuinely concurrent poll, which Part 8's idempotency
+absorbs.
+
+#### What -delete leaves behind
+
+Deleting removes **the alarm clock**. Every watchman already in the building
+stays there.
+
+Concretely: eight lifecycle workflows tracking eight TFRs, still running, still
+holding their timers. What they no longer get is `tfr-sync` and `tfr-removed`,
+because nothing is polling to send them. So:
+
+- a TFR with an end time still posts "TFR ended" when its timer fires — correct
+  by luck
+- a TFR **withdrawn** from the FAA list is never noticed: no "cancelled", ever
+- a TFR with **no end time** — your wildfires — waits forever
+
+`-delete` is not "turn the service off." It is "turn off the part that notices
+change," leaving a service that still talks but can only be right by accident.
+
+**Pause is usually what you want:**
+
+```
+temporal schedule toggle --schedule-id tfr-poller-schedule --pause --reason "FAA 503s"
+temporal schedule toggle --schedule-id tfr-poller-schedule --unpause
+```
+
+Same effect on polling, but reversible, visible in `describe`, carries a reason
+— and survives `make schedule`, because the update deliberately does not reset
+`Paused`. Reach for `-delete` when tearing down a dev environment; reach for
+pause when something is wrong in production.
+
+### Run it for real
+
+Three terminals.
+
+```
+temporal server start-dev                 # UI on :8233, note the Schedules tab
+FILTER_MODE=state make dry-run            # worker; stays running until Ctrl-C
+make schedule
+```
+
+`make dry-run` blocks until you interrupt it. After two startup lines it goes
+**silent**, which is correct — it is just listening on the task queue. One
+wrinkle: `main()` logs a failure but does not `os.Exit(1)`, so a worker that
+failed to start exits with status **0** and looks like a clean shutdown. Read the
+last line, not the exit code.
+
+Then describe what you built:
+
+```
+temporal schedule describe --schedule-id tfr-poller-schedule
+```
+
+```
+  ScheduleId        tfr-poller-schedule
+  Action            {"ID":"tfr-poll","Workflow":"TFRPollerWorkflow","Args":[],...}
+  Spec              [{"every":"5m 0s"}]
+  Jitter            30s
+  OverlapPolicy     Skip
+  CatchupWindow     1m 0s
+  Paused            false
+  NextRunTime       5 minutes from now
+  LastRunTime       12 seconds ago
+  RunningWorkflows  []
+  CreatedAt         1 minute ago
+  LastUpdateAt      56 seconds ago
+  ActionCounts      {"Total":1,"MissedCatchupWindow":0,"SkippedOverlap":0}
+```
+
+Things to read off that:
+
+- **`Args: []`** confirms the poller really does receive nothing.
+- **`NextRunTime`** is the thing no `for { sleep }` loop could ever tell you.
+- **`LastRunTime 12 seconds ago` with `ActionCounts.Total: 1`** — it already
+  polled, unprompted. Interval specs are epoch-aligned, so the first firing
+  lands on the next five-minute boundary after creation, not five minutes after
+  it.
+- **`LastUpdateAt` earlier than `CreatedAt`** means a second `make schedule` took
+  the `ErrScheduleAlreadyRunning` → `Update` path. If `Create` had errored out,
+  the two would be equal.
+
+#### Change the interval with no deploy
+
+```
+make schedule POLL_INTERVAL=10m
+```
+
+Note where the variable goes: **after the target**, not before `make`. This is a
+real trap in this repo. The Makefile does `include .env` + `export`, and in GNU
+make an `include`d file is a set of *makefile assignments* — which **beat** the
+environment. So `POLL_INTERVAL=10m make schedule` is silently ignored for any
+variable `.env` also defines. A make command-line variable outranks both.
+
+(`FILTER_MODE=state make dry-run` works only because `.env` happens not to set
+`FILTER_MODE`. It would stop working the day someone adds one.)
+
+Describe again and `Spec` reads `every 10m 0s`, with **no worker restart and no
+rebuild**. That single command is the whole argument for Part 10.
+
+#### Prove the pause survives
+
+The only check here that can still fail:
+
+```
+temporal schedule toggle --schedule-id tfr-poller-schedule --pause --reason "testing"
+make schedule
+temporal schedule describe --schedule-id tfr-poller-schedule
+```
+
+```
+  Notes             testing
+  Paused            true
+  LastUpdateAt      now
+```
+
+`LastUpdateAt now` proves `DoUpdate` ran; `Paused` and `Notes` both came through
+untouched. If `Paused` comes back `false`, `DoUpdate` is clobbering
+`sched.State`.
+
+(A paused schedule still *shows* a `NextRunTime`. That is the nominal timeline,
+not a promise — watch `ActionCounts.Total` stay put through it.)
+
+#### Trigger, and watch the ids
+
+```
+temporal schedule toggle --schedule-id tfr-poller-schedule --unpause
+make schedule-trigger
+temporal workflow list
+```
+
+```
+   Status             WorkflowId                    Type            StartTime
+  Running    tfr-poll-2026-11-14T00:49:36Z  TFRPollerWorkflow     now
+  Running    tfr-6_7136                     TFRLifecycleWorkflow  4 minutes ago
+  Completed  tfr-poll-2026-11-14T00:45:00Z  TFRPollerWorkflow     4 minutes ago
+```
+
+The scheduled run sits on a clean five-minute mark; the triggered one carries
+real seconds. Both are UTC.
+
+And `tfr-6_7136` is the payoff: a real NOTAM, picked up by the `00:45:00Z`
+firing that happened with no input from you. Schedule → poller →
+`EnsureLifecycle` → a lifecycle workflow now sitting in `wait()` on its timers.
+
+#### Delete, and see what stays
+
+```
+make schedule-delete
+temporal workflow list
+```
+
+```
+  Running    tfr-6_7136                     TFRLifecycleWorkflow  4 minutes ago
+  Completed  tfr-poll-2026-11-14T00:49:36Z  TFRPollerWorkflow     23 seconds ago
+  Completed  tfr-poll-2026-11-14T00:45:00Z  TFRPollerWorkflow     4 minutes ago
+```
+
+The lifecycle workflow is still running. The clock is gone; the watchmen are not.
+For a dev environment, clear them out:
+
+```
+temporal workflow terminate --query 'WorkflowType="TFRLifecycleWorkflow"' --reason "dev cleanup"
+```
+
+### Check your work
+
+1. `make schedule` twice in a row logs **created** then **updated**. If the
+   second one errors, `errors.Is` is not matching —
+   check you used `temporal.ErrScheduleAlreadyRunning` and not the `client`
+   package.
+2. `make schedule POLL_INTERVAL=10m` changes `Spec`. If it does not, you put the
+   variable before `make` instead of after the target.
+3. Pause, then `make schedule`: `Paused` stays `true` and `Notes` survives.
+4. Durations in your own logs read `"5m0s"`, not `300000000000`. `slog`'s JSON
+   handler encodes a `time.Duration` as nanoseconds, so log
+   `cfg.PollInterval.String()`.
+5. After `make schedule-delete`, lifecycle workflows are still `Running`. If
+   they vanished, you deleted more than the schedule.
 
 ---
 
