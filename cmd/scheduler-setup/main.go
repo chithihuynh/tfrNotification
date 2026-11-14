@@ -142,7 +142,9 @@ func createOrUpdate(ctx context.Context, c client.Client, cfg *config.Config, lo
 	if err == nil {
 		log.Info("schedule created",
 			"schedule_id", activities.PollerScheduleID,
-			"interval", cfg.PollInterval,
+			// .String(), because slog's JSON handler encodes a time.Duration
+			// as raw nanoseconds: 300000000000 rather than "5m0s".
+			"interval", cfg.PollInterval.String(),
 			"task_queue", cfg.TemporalTaskQueue)
 		return nil
 	}
@@ -187,7 +189,7 @@ func createOrUpdate(ctx context.Context, c client.Client, cfg *config.Config, lo
 
 	log.Info("schedule updated",
 		"schedule_id", activities.PollerScheduleID,
-		"interval", cfg.PollInterval,
+		"interval", cfg.PollInterval.String(),
 		"task_queue", cfg.TemporalTaskQueue)
 
 	return nil
