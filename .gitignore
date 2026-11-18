@@ -16,3 +16,6 @@ vendor/
 .DS_Store
 *.swp
 context.md
+
+# Claude Code per-machine settings
+.claude/settings.local.json
