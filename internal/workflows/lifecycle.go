@@ -295,6 +295,46 @@ func (s *lifecycleState) track() error {
 	}
 }
 
+// readyToContinue reports whether this run should hand over to a fresh one
+// now. Both questions must be answered yes:
+//
+//  1. Is the notebook thick enough? Either this run has received
+//     continueAsNewAfterSyncs sync signals, or the server suggests it. The
+//     server's hint matters because it measures history in bytes, and every
+//     sync carries a whole TFR snapshot.
+//
+//  2. Is the doormat empty? A signal that has arrived but not been read is
+//     lost when the run ends: it stays behind in this run's history. So with
+//     anything waiting, the answer is "not yet". The caller goes round once
+//     more, wait() handles the signal straight away, and we ask again.
+//
+// Every input is replay-safe. syncCount is rebuilt from the signals in
+// history. The server's hint is read from the WorkflowTaskStarted event. The
+// mailbox lengths depend only on which signals history says have arrived.
+func (s *lifecycleState) readyToContinue() bool {
+	// Question 1: is the notebook thick enough?
+	reachedLimit := s.syncCount >= continueAsNewAfterSyncs
+	serverSuggests := workflow.GetInfo(s.ctx).GetContinueAsNewSuggested()
+
+	if !reachedLimit && !serverSuggests {
+		return false
+	}
+
+	// Question 2: is the doormat empty?
+	waitingSyncs := s.syncCh.Len()
+	waitingRemovals := s.removedCh.Len()
+
+	if waitingSyncs > 0 || waitingRemovals > 0 {
+		s.log.Info("ready to continue, but signals are waiting; handling them first",
+			"notam_id", s.notamID,
+			"waiting_syncs", waitingSyncs,
+			"waiting_removals", waitingRemovals)
+		return false
+	}
+
+	return true
+}
+
 // Helper functions
 
 // post sends one lifecycle message and returns its Telegram message id.
