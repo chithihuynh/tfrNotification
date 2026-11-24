@@ -54,6 +54,15 @@ type lifecycleState struct {
 	// which a content hash could not distinguish from the earlier message.
 	amendments int
 
+	// syncCount is how many sync signals THIS RUN has received. It measures
+	// the notebook, not the wildfire: it decides when this run's history is
+	// long enough to hand over, so every new run must start it at zero.
+	//
+	// Deliberately NOT carried by ContinueAsNew, unlike amendments just above.
+	// Both are ints that only go up. They belong in different buckets because
+	// of what they mean, not how they look.
+	syncCount int
+
 	// The signal mailboxes, fetched once at startup.
 	removedCh workflow.ReceiveChannel
 	syncCh    workflow.ReceiveChannel
@@ -72,6 +81,22 @@ const (
 	// waitDone: the workflow has said its last word. The caller should return
 	waitDone
 )
+
+// continueAsNewAfterSyncs is how many sync signals one run may receive before
+// it hands over to a fresh run with ContinueAsNew.
+//
+// It counts syncs rather than time, because syncs are what fill the history:
+// every poll sends one to every tracked TFR whether or not anything changed.
+// An unchanged sync costs about 4 events (signal received, workflow task
+// scheduled, started, completed), or about 6 when an end-time timer has to be
+// cancelled and re-armed. So 500 syncs is roughly 2,000-3,000 events: well
+// under the server's 10,240-event warning and far from its 51,200 limit. At
+// the 5-minute poll floor, that is one hand-over every 1.7 days or so.
+//
+// It is not the only trigger. The server's own suggestion also counts,
+// because the server measures history in bytes, which a count of signals
+// cannot see.
+const continueAsNewAfterSyncs = 500
 
 func TFRLifecycleWorkflow(ctx workflow.Context, in activities.LifecycleInput) error {
 	s := &lifecycleState{
@@ -416,6 +441,10 @@ func (s *lifecycleState) wait(deadline time.Time) (waitResult, error) {
 
 		return waitDone, nil
 	case gotSync:
+		// Count every sync, changed or not. The unchanged ones are the ones
+		// that pile up in history, so they must count toward the hand-over.
+		s.syncCount++
+
 		// Everypoll signals every matching TFR, so most arrivals say nothing
 		// new. The fingerprint makes that a string compare instead of walking
 		// nested geometry.
