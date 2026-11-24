@@ -251,10 +251,18 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in activities.LifecycleInput) er
 //     ever continue from inside this loop, so this is always where the new one
 //     picks up.
 //
-// It returns nil when the workflow has finished, or the error from a failed
-// post.
+// It returns nil when the workflow has finished, the error from a failed
+// post, or a ContinueAsNewError when this run hands over to a fresh one.
 func (s *lifecycleState) track() error {
 	for {
+		// Step 0: hand over to a fresh run if this one's history is long
+		// enough. Asked here, at the top of the loop, because this is the one
+		// quiet point (no post in flight, no timer armed), and it is exactly
+		// where a continued run picks up.
+		if s.readyToContinue() {
+			return s.continueAsNew()
+		}
+
 		// Recompute from the CURRENT snapshot on every pass. This one line is
 		// what makes an amendment take effect: a zero deadline means "arm no
 		// timer", a real one means "arm a timer from this moment".
@@ -333,6 +341,48 @@ func (s *lifecycleState) readyToContinue() bool {
 	}
 
 	return true
+}
+
+// continueAsNew ends this run and starts a fresh one under the same workflow
+// id, with the TFR's story so far as the new run's input.
+//
+// The note is built from the CURRENT state, never from this run's own input:
+// the snapshot may have been amended since this run started, and postedSteps
+// and amendments have grown. Anything about the notebook rather than the
+// wildfire, above all syncCount, is left off so that it resets.
+//
+// Returning the error is the hand-over. Temporal records it as this run's
+// ending, then starts the next run with the note.
+func (s *lifecycleState) continueAsNew() error {
+	// Step 1: write the note: page one of the new notebook.
+	note := activities.LifecycleInput{
+		NotamID: s.notamID,
+
+		// The CURRENT snapshot, with every amendment applied. Passing the
+		// snapshot this run started with would roll the TFR back.
+		Snapshot: s.snapshot,
+
+		// Filled in, so the new run knows it is a continuation (4c).
+		Continued: &activities.ContinuedState{
+			RootMessageID: s.rootMessageID,
+			PostedSteps:   s.postedSteps,
+			Amendments:    s.amendments, // travels WITH PostedSteps
+		},
+	}
+
+	// Step 2: one line in the log, so a live run shows why it handed over.
+	s.log.Info("continuing as new",
+		"notam_id", s.notamID,
+		"syncs_this_run", s.syncCount,
+		"history_length", workflow.GetInfo(s.ctx).GetCurrentHistoryLength(),
+		"amendments", s.amendments,
+		"posted_steps", len(s.postedSteps))
+
+	// Step 3: hand over. The workflow type is the registered NAME, the same
+	// wire-format string the poller starts it with, rather than the Go
+	// function, so both kinds of run are unmistakably the same workflow type.
+	return workflow.NewContinueAsNewError(s.ctx,
+		activities.LifecycleWorkflowType, note)
 }
 
 // Helper functions
