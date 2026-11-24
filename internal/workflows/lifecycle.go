@@ -88,6 +88,41 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in activities.LifecycleInput) er
 		syncCh:      workflow.GetSignalChannel(ctx, activities.SignalSync),
 	}
 
+	// --- 0. A continued run picks up where the last one left off ----------
+	//
+	// ContinueAsNew calls this function again from the top. A filled-in
+	// Continued means the announcement and the start are already behind us:
+	// restore the story so far and go straight back to waiting.
+	if in.Continued != nil {
+		// Step 1: the thread root, so follow-ups still reply to the
+		// announcement.
+		s.rootMessageID = in.Continued.RootMessageID
+
+		// Step 2: the amendment counter. It must arrive together with
+		// postedSteps below, or the next update reuses an old key and is
+		// silently dropped (the camera that restarts at IMG_0001).
+		s.amendments = in.Continued.Amendments
+
+		// Step 3: the record of what has been sent. Copied INTO the map the
+		// constructor already made, rather than adopting the decoded one: if
+		// the note's posted_steps was missing or null, the decoded map is nil,
+		// and post() writing to a nil map would panic. Ranging over a nil map
+		// is safe and simply does nothing.
+		for key, messageID := range in.Continued.PostedSteps {
+			s.postedSteps[key] = messageID
+		}
+
+		// Step 4: one line in the log, so a live run shows the hand-over.
+		s.log.Info("continued from a previous run",
+			"notam_id", s.notamID,
+			"root_message_id", s.rootMessageID,
+			"amendments", s.amendments,
+			"posted_steps", len(s.postedSteps))
+
+		// Step 5: straight to step 3. Steps 1 and 2 never run again.
+		return s.track()
+	}
+
 	// Whichever wait receives the sigal decodes into this. Declared up here
 	// because start wait need it.
 	var removed activities.RemovalInfo
@@ -177,31 +212,51 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in activities.LifecycleInput) er
 	}
 
 	// --- 3. Wait for the end, an amendment, or a cancellation -------------
+	return s.track()
+
+}
+
+// track is step 3 of the lifecycle: wait for the end, an amendment or a
+// removal, and say the last word when one of them finishes the TFR.
+//
+// It is its own method because there are now two ways in:
+//
+//   - A first run arrives here after announcing and waiting for the start.
+//   - A continued run, started by ContinueAsNew, comes straight here. Runs only
+//     ever continue from inside this loop, so this is always where the new one
+//     picks up.
+//
+// It returns nil when the workflow has finished, or the error from a failed
+// post.
+func (s *lifecycleState) track() error {
 	for {
 		// Recompute from the CURRENT snapshot on every pass. This one line is
 		// what makes an amendment take effect: a zero deadline means "arm no
 		// timer", a real one means "arm a timer from this moment".
 		var deadline time.Time
-		tfr := s.snapshot.TFR // re-read every pass, shadowing the outer one #TODO: I really still dont understand how this s is updated here. It looks like we are just looking at the same declared s.
+		tfr := s.snapshot.TFR
 		if tfr.HasEnd() {
 			deadline = *tfr.End
 		}
 
+		// Step 1: block until the deadline, a removal, or a sync signal.
 		result, err := s.wait(deadline)
 		if err != nil {
 			return err
 		}
 
+		// Step 2: decide what the wait's outcome means for this loop.
 		switch result {
 		case waitDone:
 			// wait() already posted the closing message.
 			return nil
 		case waitContinue:
-			// An amendment was handled. Go round again and re-arm from it.
+			// An amendment was handled, or a sync said nothing new. Go round
+			// again and re-arm from the current snapshot.
 			continue
 		}
 
-		// --- 4. Only waitTimer reaches here: the TFR expired --------------
+		// Step 3: only waitTimer reaches here, so the TFR has expired.
 		endedID, err := s.post(telegram.StepEnded, telegram.FormatEnded(tfr))
 		if err != nil {
 			return err
@@ -212,9 +267,7 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in activities.LifecycleInput) er
 			"message_id", endedID)
 
 		return nil
-
 	}
-
 }
 
 // Helper functions
