@@ -148,10 +148,6 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in activities.LifecycleInput) er
 		return s.track()
 	}
 
-	// Whichever wait receives the sigal decodes into this. Declared up here
-	// because start wait need it.
-	var removed activities.RemovalInfo
-
 	// --- 1. Announce -------------------------------------------------------
 	now := workflow.Now(ctx).UTC()
 
@@ -180,60 +176,46 @@ func TFRLifecycleWorkflow(ctx workflow.Context, in activities.LifecycleInput) er
 	// --- 2. Wait for the start time, then say it is active -----------------
 
 	if announcedBeforeStart {
-		untilStart := s.snapshot.TFR.Start.Sub(workflow.Now(ctx))
-
-		s.log.Info("waiting for the TFR to start", "duration", untilStart)
-
-		startCtx, cancelStart := workflow.WithCancel(ctx)
-		startTimer := workflow.NewTimer(startCtx, untilStart)
-
-		var reachedStart bool
-		var removedWhileWaiting bool
-
-		startSel := workflow.NewSelector(ctx)
-		// The selector hands back the future this branch is watching. f == startTimer.
-		startSel.AddFuture(startTimer, func(f workflow.Future) { // f is startTimer
-			if f.Get(startCtx, nil) == nil {
-				reachedStart = true
-			}
-		})
-
-		startSel.AddReceive(s.removedCh, func(c workflow.ReceiveChannel, _ bool) {
-			c.Receive(ctx, &removed)
-			removedWhileWaiting = true
-		})
-
-		// This is the wait. Nothing else is needed.
-		startSel.Select(ctx)
-		cancelStart()
-
-		// TFR cancelled before start time reached
-		// Ex: Football game cancelled
-		if removedWhileWaiting {
-			// Cancelled before it ever started. Post and stop - there is no
-			// ACTIVE message and no end to wait for.
-			if _, err := s.post(telegram.StepCancelled,
-				telegram.FormatCancelled(s.snapshot.TFR)); err != nil {
-				return err
-			}
-
-			s.log.Info("TFR cancelled before it started", "notam_id", in.NotamID, "reason", removed.Reason)
-			return nil
-		}
-
-		// TFR start time reached
-		// Ex: Football game TFR announced a 2 days before.
-		//   Now 2 days after it is active
-		if reachedStart {
-			activeID, err := s.post(telegram.StepActive,
-				telegram.FormatActive(s.snapshot.TFR))
+		// Go round until the start time arrives. The condition is re-read on
+		// every pass from the CURRENT snapshot: an amendment may have moved the
+		// start later, earlier, or into the past, and this handles all three
+		// without a special case.
+		for s.snapshot.TFR.Start.After(workflow.Now(ctx)) {
+			// Step 1: wait for the start, a removal, or a sync. The same wait()
+			// step 3 uses, so the start-wait now hears amendments too.
+			result, err := s.wait(s.snapshot.TFR.Start, "start")
 			if err != nil {
 				return err
 			}
 
-			s.log.Info("TFR became active", "notam_id", in.NotamID, "message_id", activeID, "reply_to", s.rootMessageID)
+			// Step 2: what the wait's outcome means here.
+			if result == waitDone {
+				// Removed (CANCELLED) or amended out of the region (OUT OF
+				// AREA). wait() has already posted the last word.
+				// Ex: Football game cancelled
+				return nil
+			}
+			if result == waitTimer {
+				// The start time arrived.
+				break
+			}
+
+			// waitContinue: a sync was handled. If it moved the start, the
+			// loop condition re-reads the new one.
 		}
 
+		// Step 3: the TFR has started.
+		// Ex: Football game TFR announced 2 days before. Now it is active.
+		activeID, err := s.post(telegram.StepActive,
+			telegram.FormatActive(s.snapshot.TFR))
+		if err != nil {
+			return err
+		}
+
+		s.log.Info("TFR became active",
+			"notam_id", s.notamID,
+			"message_id", activeID,
+			"reply_to", s.rootMessageID)
 	}
 
 	// --- 3. Wait for the end, an amendment, or a cancellation -------------
@@ -273,7 +255,7 @@ func (s *lifecycleState) track() error {
 		}
 
 		// Step 1: block until the deadline, a removal, or a sync signal.
-		result, err := s.wait(deadline)
+		result, err := s.wait(deadline, "end")
 		if err != nil {
 			return err
 		}
@@ -460,11 +442,14 @@ func (s *lifecycleState) postKey(step telegram.Step) string {
 // is removed from the FAA list, or an amendment comes in.
 //
 // A zero deadline arms no timer at all, so the wait becomes signal-only and can
-// last indefinately. That is the permanent-TFR case.
+// last indefinitely. That is the permanent-TFR case.
+//
+// waitingFor names what the deadline is: "start" or "end". It only changes the
+// log line; the wait itself is the same for both.
 //
 // It handles the removal and amendment cases itself, because it is the thing
 // holding the payload. The caller handles the timer case.
-func (s *lifecycleState) wait(deadline time.Time) (waitResult, error) {
+func (s *lifecycleState) wait(deadline time.Time, waitingFor string) (waitResult, error) {
 	// A cancellable context just for the timer, so it can be released rather
 	// than left armed. Fresh on every call.
 	timerCtx, cancelTimer := workflow.WithCancel(s.ctx)
@@ -483,7 +468,7 @@ func (s *lifecycleState) wait(deadline time.Time) (waitResult, error) {
 	if !deadline.IsZero() { // #NOTE: deadline.IsZero replaced tfr.HasEnd(). Decision now moved to the caller, which computes the deadline from the current snapshot each pass. `wait` just honours wahtever its handed
 		untilDeadline := deadline.Sub(workflow.Now(s.ctx))
 
-		s.log.Info("waiting for the TFR to end",
+		s.log.Info("waiting for the TFR to "+waitingFor,
 			"notam_id", s.notamID,
 			"duration", untilDeadline)
 

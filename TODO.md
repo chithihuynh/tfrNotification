@@ -256,7 +256,7 @@ looking them up.
 
 ## Worth thinking about
 
-- [ ] **WAIT 1 ignores amendments** — `internal/workflows/lifecycle.go`
+- [x] **WAIT 1 ignores amendments** — `internal/workflows/lifecycle.go`
 
   The start wait (`startSel`) has branches for the start timer and `removedCh`,
   but **not `syncCh`**. So a `tfr-sync` signal arriving before the TFR starts
@@ -309,6 +309,33 @@ looking them up.
 
   A test worth adding alongside it: amend the start time while pending, and
   assert ACTIVE is posted at the **new** start, not the original.
+
+  **Done in Part 12**, test first: `TestLifecyclePostponedStart` failed on the
+  old code (ACTIVE a day early, UPDATED three days late), then passed once the
+  start-wait became the `wait()` loop above. The log wrinkle is fixed too:
+  `wait()` takes a `waitingFor` of `"start"` or `"end"`. Also seen live in Part
+  11 before the fix: `tfr-6_8989`, not yet started, had every sync sitting
+  unread.
+
+- [ ] **The start-wait has no hand-over** — `internal/workflows/lifecycle.go`
+
+  Part 11's gate, `readyToContinue`, is only asked inside `track()`. Since the
+  WAIT 1 fix, the start-wait reads every sync too, at about 6 events each (the
+  start timer is cancelled and re-armed). So a TFR announced **about 30 days**
+  before its start would reach the 51,200-event cap before it ever started.
+  (Before the fix it was about 44 days: the signals were still written to
+  history, just never read.)
+
+  Left deliberately in Part 12 (Option A), because the fix reaches further than
+  it looks. The start-wait would need its own gate, and the continued-run branch
+  would then have to go back into the start-wait when the start is still in the
+  future, instead of straight to `track()`. That reopens Part 11's resume logic.
+  `postedSteps` already makes reaching ACTIVE a second time safe.
+
+  A test worth writing first: a TFR announced well ahead, with
+  `env.SetContinueAsNewSuggested(true)` during the start-wait. Assert that the
+  run hands over, and that the continued run still posts ACTIVE at the start,
+  exactly once.
 
 
 - [ ] **Burn `iota` 0 in `waitResult`** — `internal/workflows/lifecycle.go`
@@ -382,7 +409,8 @@ looking them up.
   under it. `staticcheck` flags this as ST1021.
 
 - [ ] **Comment typos** — `internal/workflows/lifecycle.go`
-  - line 55 `sigal` → `signal`
+  - ~~line 55 `sigal` → `signal`~~ (the comment was deleted with the old
+    start-wait in Part 12)
   - line 176 `has end time` → `has an end time`
   - line 189 `genuienly` → `genuinely`
 
