@@ -115,8 +115,18 @@ to know where you are.
   - [Trigger and delete](#trigger-and-delete)
   - [Run it for real](#run-it-for-real-1)
   - [Check your work](#check-your-work-5)
-- [ ] [Part 11 — ContinueAsNew](#part-11--continueasnew)
+- [x] [Part 11 — ContinueAsNew](#part-11--continueasnew)
+  - [Why the lifecycle workflow](#why-the-lifecycle-workflow)
+  - [Sorting the state](#sorting-the-state)
   - [The counter bug](#the-counter-bug)
+  - [The note](#the-note)
+  - [Resuming where the last run stopped](#resuming-where-the-last-run-stopped)
+  - [The gate](#the-gate)
+  - [Runs already in flight](#runs-already-in-flight)
+  - [Who still finds it](#who-still-finds-it)
+  - [Testing across a run boundary](#testing-across-a-run-boundary)
+  - [Run it for real](#run-it-for-real-2)
+  - [Check your work](#check-your-work-6)
 - [ ] [Part 12 — Testing, and time travel](#part-12--testing-and-time-travel)
   - [Testing "it stays open forever"](#testing-it-stays-open-forever)
   - [Tests worth writing](#tests-worth-writing)
@@ -5068,7 +5078,9 @@ was the entire point.
 
 Note the suffix uses the **nominal** time, not the jittered actual start. Ids
 stay predictable even with jitter on. And a triggered run carries real seconds,
-so manual and scheduled runs can never collide.
+so manual and scheduled runs can never collide. Two manual triggers within the
+same second can, though: they get the same id, and only the first starts. Part
+11 runs into this.
 
 ### cmd/scheduler-setup
 
@@ -5529,7 +5541,7 @@ Three terminals.
 
 ```
 temporal server start-dev                 # UI on :8233, note the Schedules tab
-FILTER_MODE=state make dry-run            # worker; stays running until Ctrl-C
+make dry-run FILTER_MODE=state            # worker; stays running until Ctrl-C
 make schedule
 ```
 
@@ -5585,8 +5597,9 @@ make an `include`d file is a set of *makefile assignments* — which **beat** th
 environment. So `POLL_INTERVAL=10m make schedule` is silently ignored for any
 variable `.env` also defines. A make command-line variable outranks both.
 
-(`FILTER_MODE=state make dry-run` works only because `.env` happens not to set
-`FILTER_MODE`. It would stop working the day someone adds one.)
+(`FILTER_MODE=state make dry-run` worked here only because `.env` happened not
+to set `FILTER_MODE`. By Part 11 it did, and the variable was silently ignored —
+so it goes after the target too: `make dry-run FILTER_MODE=state`.)
 
 Describe again and `Spec` reads `every 10m 0s`, with **no worker restart and no
 rebuild**. That single command is the whole argument for Part 10.
@@ -5675,40 +5688,1132 @@ temporal workflow terminate --query 'WorkflowType="TFRLifecycleWorkflow"' --reas
 
 ## Part 11 — ContinueAsNew
 
-A wildfire TFR amended daily for three months accumulates event history
-indefinitely. History is capped, and a huge one slows replay.
+Part 10 solved the poller's history problem by not having one: every poll is its
+own short execution. The lifecycle workflow cannot take the same way out. Its
+whole job is to stay open for the life of a TFR and remember what it has said —
+and some TFRs live for months.
 
-`ContinueAsNew` atomically completes the current run and starts a fresh one with
-the same workflow id and an empty history:
+### Why the lifecycle workflow
 
-```go
-if s.syncCount >= continueAsNewAfterSyncs {
-    return workflow.NewContinueAsNewError(ctx, LifecycleWorkflowType, s.continueInput())
-}
+Every poll sends a `tfr-sync` to every tracked TFR, whether or not anything
+changed. A sync that changes nothing still writes about four events:
+
+```
+WorkflowExecutionSignaled    the sync arrives
+WorkflowTaskScheduled
+WorkflowTaskStarted          wait() reads it; the fingerprint matches
+WorkflowTaskCompleted
 ```
 
-Everything you need must be carried in the new input — the new run starts with
-no memory. For us: the thread root id, `postedSteps`, and whether we announced.
+Two more — `TimerCanceled`, `TimerStarted` — when the TFR has an end time,
+because `wait()` releases its timer and the loop arms a fresh one.
+
+A wildfire with no end time, at the five-minute poll floor:
+
+```
+4 events × 288 polls/day ≈ 1,150 events/day
+51,200 ÷ 1,150           ≈ 44 days
+```
+
+At 51,200 events the server **terminates** the workflow. No ENDED, no
+CANCELLED: the updates just stop, on a fire that is still burning. Size is capped
+too, at 50 MB, and every sync carries the whole TFR snapshot, shapes and all — so
+the byte limit may well arrive first.
+
+Well short of the cap, a long history still costs. A worker restart replays every
+event before the workflow can do anything at all.
+
+#### The fresh notebook
+
+Part 9's assistant with amnesia rereads the diary from page one every time they
+wake. A wildfire knocks on their door every five minutes — *"still here, nothing
+changed"* — and every knock goes in the diary.
+
+ContinueAsNew is: close the thick diary, open a new one, and write on page one
+
+> Tracking TFR 6/5408. The announcement is message 812. Already posted: new,
+> active, updated:1, updated:2. Current shape and times: … Amendments so far: 2.
+
+— then carry on as if nothing happened.
+
+```
+workflow id: tfr-6_5408   (never changes)
+
+run 1:  [start][announce][sync][sync] ... [sync]   → ContinueAsNew(note)
+run 2:  [start(note)][sync][sync] ... [sync]       → ContinueAsNew(note)
+run 3:  [start(note)][sync] ... [removed][CANCELLED posted]   → done
+```
+
+Mechanically, `ContinueAsNew` **atomically** completes the current run and
+starts a new one with the **same workflow id**, a new run id, and an empty
+history. The only thing the new run knows is its input.
+
+#### The old notebooks
+
+Closed runs — `ContinuedAsNew` ones included — are kept until the namespace's
+retention period runs out, counted from when each one closed, and are then
+deleted. They cost no compute: a worker only ever replays the *current* run. And
+the poller never mistakes them for live TFRs, because `runningLifecycleIDs`
+filters on `ExecutionStatus = "Running"`.
+
+```
+temporal workflow list --query 'WorkflowId = "tfr-6_5408"'
+temporal operator namespace describe -n default      # look for the retention line
+```
+
+On `temporal server start-dev` without `--db-filename` none of this matters: the
+server is in memory, and a restart wipes every run anyway.
+
+### Sorting the state
+
+The new run knows only what is on the note, so every field of `lifecycleState`
+needs a decision. Two questions, in this order:
+
+1. **Can the new run get it from Temporal without being told?** Then it is
+   **rebuilt**.
+2. Otherwise: **is it about the wildfire, or about the notebook?** About the
+   wildfire — the TFR's story so far — it is **carried**. About the notebook —
+   this run's history — it **resets**.
+
+| Rebuilt | Carried (goes on the note) | Reset |
+|---|---|---|
+| `ctx`, `actx`, `log` | `notamID` | `syncCount` (new) |
+| `workflowID` | `snapshot` — the **current** one | |
+| `removedCh`, `syncCh` — but empty them first | `rootMessageID` | |
+| | `postedSteps` | |
+| | `amendments` | |
+
+Two of these are easy to get wrong.
+
+**`workflowID` is rebuilt, not carried.** It *is* about the wildfire, but
+ContinueAsNew keeps the workflow id, so `GetInfo(ctx).WorkflowExecution.ID`
+returns the same string in every run without being told. The run id is the one
+that changes on every hand-over — which is why idempotency keys are built from
+the workflow id. Part 8's bug, where `workflowID` held `.RunID`, was harmless
+with one run per TFR. Here it would have given every key a new prefix at every
+hand-over, and the duplicate check would have stopped recognising anything.
+
+**The channels are rebuilt, but their contents are not.** `GetSignalChannel`
+gives the new run a fresh mailbox, and signals sent to the workflow id land in
+whichever run is current. But a signal that has *arrived* and not been *read*
+stays behind in the old run's history. That is a bug to prevent, not a reset to
+want — see [The gate](#the-gate).
+
+`ctx`, `actx` and the channels could not be carried even if you tried. The note
+crosses as JSON, and a `workflow.Context` is a live object.
 
 ### The counter bug
 
-I had two counters and reset both:
+Carried and Reset can both hold an `int` that only goes up. Nothing in the type
+says which bucket it belongs in.
+
+Since Part 7 every message has a name — its post key — and `post()` refuses to
+send a name it has sent before. Updates get their names from a counter:
+`updated:1`, `updated:2`. So two fields work as a pair:
+
+- `amendments` **produces** the keys, in `postKey`.
+- `postedSteps` **remembers** which keys were used, in `post`.
+
+Carry the map but reset the counter, and the next real amendment is named
+`updated:1` again. `updated:1` is already in `postedSteps`, so `post()` takes it
+for a repeat:
 
 ```go
-SyncCount:   0,                  // correct: gates when to restart
-UpdateCount: 0,                  // WRONG
+if id, ok := s.postedSteps[key]; ok {
+	s.log.Debug("step already posted; skipping", ...) // Debug: invisible by default
+	return id, nil                                     // success, with the OLD message id
+}
 ```
 
-`updateCount` numbers the per-amendment idempotency keys — `updated-1`,
-`updated-2`. Reset it, and run two mints `updated-1` again, finds it already in
-`postedSteps`, and **silently suppresses a real amendment**. No error, no log; a
-message just never arrives.
+No error, no failed activity — no activity at all. The workflow even updates its
+snapshot correctly. The only symptom is a Telegram message that never arrives,
+and nobody notices a message that never arrives. It gets worse with every
+hand-over, too: run 2 swallows the first two amendments, run 3 the first three.
 
-Ask of every piece of carried state: *is this scoped to the run, or to the
-workflow?* Run-scoped state resets. Workflow-scoped state must not.
+#### The camera and the memory card
 
-This is also why idempotency keys use the workflow id rather than the run id —
-the run id changes on every ContinueAsNew.
+You copy photos from your camera into a folder with "skip any file whose name
+already exists", so you never get duplicates. Then you put a new memory card in,
+and the camera starts numbering at `IMG_0001` again. The new photos have last
+month's names, and the copy skips them as already there. Nothing tells you.
+
+| Camera | Workflow |
+|---|---|
+| the folder | `postedSteps` |
+| the camera's numbering | `amendments` |
+| a new memory card | ContinueAsNew |
+
+**If you carry the list, carry the counter.** Resetting a counter makes new
+things reuse old names, and anything that de-duplicates by name will drop them.
+When you are unsure which bucket a counter belongs in, ask: *if this restarted
+from zero, would anything new get confused with something that already
+happened?* If yes, carry it.
+
+### The note
+
+ContinueAsNew calls `TFRLifecycleWorkflow` again with a fresh `LifecycleInput`,
+so the note *is* `LifecycleInput`. It now has two callers — the poller starting a
+first run, and the workflow starting a continued one — and it needs to say which.
+
+#### The passport form
+
+A passport application has a box marked *"Previous passport number (renewals
+only)"*. A first-time applicant leaves it blank; a renewal fills it in. Whether
+it is filled in *is* the answer to "which kind of application is this?" — no
+separate yes/no question needed.
+
+In `contract.go`, replacing the old `LifecycleInput`:
+
+```go
+// LifecycleInput is what a lifecycle workflow is started with. It crosses the
+// boundary as JSON, so it lives here beside the names.
+//
+// It has two callers:
+//
+//   - The poller starts a FIRST run through SignalWithStart, and leaves
+//     Continued nil.
+//   - The workflow starts a CONTINUED run of itself through ContinueAsNew, and
+//     fills Continued in.
+//
+// Whether Continued is nil is how a run tells which kind it is.
+type LifecycleInput struct {
+	NotamID string `json:"notam_id"`
+
+	// Snapshot is the TFR as this run should start out believing it to be.
+	//
+	// On a first run that is the poller's view. On a continued run it is the
+	// previous run's CURRENT snapshot, with every amendment applied, not the one
+	// that run was started with. Carrying the original would quietly roll the
+	// TFR back to how it looked when it was first announced.
+	Snapshot TFRSnapshot `json:"snapshot"`
+
+	// Continued is the TFR's story so far. Present only when this run was
+	// started by ContinueAsNew; nil on a first run.
+	Continued *ContinuedState `json:"continued,omitempty"`
+}
+
+// ContinuedState is everything about the TFR's life that a new run cannot work
+// out for itself: page one of a fresh history.
+//
+// The test for adding a field here: is it about the TFR, or about this run's
+// history? About the TFR, carry it. About the history, leave it out so it
+// resets. syncCount is deliberately absent: it measures one run's history, so
+// the new run must start it at zero.
+type ContinuedState struct {
+	// RootMessageID is the announcement's Telegram message id. Every follow-up
+	// replies to it; without it the thread breaks.
+	RootMessageID int64 `json:"root_message_id"`
+
+	// PostedSteps maps each post key already sent to the message id it
+	// produced. It is the duplicate check's memory.
+	PostedSteps map[string]int64 `json:"posted_steps"`
+
+	// Amendments numbers the StepUpdated post keys, and must travel WITH
+	// PostedSteps. Carry the map but reset this, and the next amendment is
+	// named "updated:1" again, found already posted, and silently dropped.
+	Amendments int `json:"amendments"`
+}
+```
+
+- **`*ContinuedState` is a pointer** because a pointer can be `nil` — the blank
+  box. A struct value is always there, just full of zeros.
+- **`Snapshot` stays where it was**, but now means *"what this run should start
+  out believing"*: the poller's view on a first run, the latest amended one on a
+  continued run. One snapshot on the note, so there is never a question of which
+  one is true.
+- **`syncCount` is deliberately absent, and the comment says so.** A field that
+  is not there is exactly the one someone will be tempted to add later.
+
+#### Is it safe for runs already in flight?
+
+`LifecycleInput` is wire format. It is written into every run's
+`WorkflowExecutionStarted` as JSON, and replay decodes that JSON into whatever the
+struct looks like *today*. So:
+
+1. **Runs started before the change** have no `"continued"` key. It decodes to
+   `nil` — a first run, which they are. ✅
+2. **First runs started after it** leave `Continued` nil, and `omitempty` keeps
+   their JSON byte-for-byte what it was before the field existed. ✅
+3. **An old worker given a continued run** — two versions running at once,
+   during a rolling deploy — silently ignores the key it does not know, takes the
+   renewal for a first application, and announces again. ⚠️ With a fleet the rule
+   is **readers before writers**: ship the code that understands `Continued`
+   before the code that writes it.
+
+The change in `Snapshot`'s meaning is safe for the same reason as case 2: on a
+first run, the old meaning and the new one are the same thing.
+
+**Adding an optional field is safe. Renaming a field, removing one, or changing
+its type or meaning is not.** And what is stored is the JSON key from the tag,
+not the Go name. Rename `Amendments` to `UpdateCount` and nothing happens; change
+`json:"amendments"` and every old note decodes its counter as zero — the counter
+bug again, arriving through a rename.
+
+### Resuming where the last run stopped
+
+ContinueAsNew starts the new run from the **top** of the workflow function.
+Without a change, run 2 would begin at step 1 and announce a fire that has been
+burning for six weeks.
+
+The fix has two halves. First, step 3 — the wait-for-the-end loop — moves out of
+`TFRLifecycleWorkflow` into a method of its own, `track()`, so both kinds of run
+can reach it, and `TFRLifecycleWorkflow` now ends with `return s.track()`. That
+move is replay-safe: replay compares the *order of commands*, not which Go
+function issued them.
+
+Second, a branch directly after the `s := &lifecycleState{…}` block, before
+step 1:
+
+```go
+	// --- 0. A continued run picks up where the last one left off ----------
+	//
+	// ContinueAsNew calls this function again from the top. A filled-in
+	// Continued means the announcement and the start are already behind us:
+	// restore the story so far and go straight back to waiting.
+	if in.Continued != nil {
+		// Step 1: the thread root, so follow-ups still reply to the
+		// announcement.
+		s.rootMessageID = in.Continued.RootMessageID
+
+		// Step 2: the amendment counter. It must arrive together with
+		// postedSteps below, or the next update reuses an old key and is
+		// silently dropped (the camera that restarts at IMG_0001).
+		s.amendments = in.Continued.Amendments
+
+		// Step 3: the record of what has been sent. Copied INTO the map the
+		// constructor already made, rather than adopting the decoded one: if
+		// the note's posted_steps was missing or null, the decoded map is nil,
+		// and post() writing to a nil map would panic. Ranging over a nil map
+		// is safe and simply does nothing.
+		for key, messageID := range in.Continued.PostedSteps {
+			s.postedSteps[key] = messageID
+		}
+
+		// Step 4: one line in the log, so a live run shows the hand-over.
+		s.log.Info("continued from a previous run",
+			"notam_id", s.notamID,
+			"root_message_id", s.rootMessageID,
+			"amendments", s.amendments,
+			"posted_steps", len(s.postedSteps))
+
+		// Step 5: straight to step 3. Steps 1 and 2 never run again.
+		return s.track()
+	}
+```
+
+- **`snapshot`, `notamID` and `workflowID` need no line.** The constructor just
+  above already sets them, and on a continued run `in.Snapshot` *is* the current
+  snapshot — the change of meaning in [The note](#the-note), paying off.
+- **Ranging over a map is normally a replay red flag**, because Go visits the
+  entries in a random order. Here the loop only fills another map; no command
+  depends on the order, so replay sees the same commands every time.
+
+There is only one resume point because runs only ever continue from inside
+`track()` — the gate below lives there and nowhere else.
+
+#### Why not just fall through?
+
+Restore the state at the top and let steps 1 and 2 run, and it *mostly* works:
+`post(StepNew)` finds `new` in the carried `postedSteps` and skips. But it works
+only because of the duplicate check, not because the code says what it means:
+
+- the `announced TFR` log line is written again at every hand-over, and is false;
+- an amendment that moved the start time into the future would send run 2 back
+  into the start-wait, which ignores `syncCh` (the WAIT 1 entry in `TODO.md`);
+- any future bug in the duplicate check would surface as a duplicate
+  announcement in your channel.
+
+One `if` makes the code say exactly what happens.
+
+### The gate
+
+When to hand over, and how. The rule of thumb: **switch notebooks between
+chores, with the doormat empty** — not halfway through posting a message, and
+not with unread letters lying on the mat, which would be left behind with the
+old notebook.
+
+```
+every pass of the track() loop:
+
+  notebook thick enough?   (syncCount ≥ limit  OR  server suggests)
+  ├─ no  → wait() as usual
+  └─ yes → doormat empty?  (both mailboxes empty)
+           ├─ no  → wait() as usual (it handles the letter at once), ask again next pass
+           └─ yes → write the note, return ContinueAsNewError
+```
+
+#### Counting syncs
+
+The limit, after the `waitResult` constants:
+
+```go
+// continueAsNewAfterSyncs is how many sync signals one run may receive before
+// it hands over to a fresh run with ContinueAsNew.
+//
+// It counts syncs rather than time, because syncs are what fill the history:
+// every poll sends one to every tracked TFR whether or not anything changed.
+// An unchanged sync costs about 4 events (signal received, workflow task
+// scheduled, started, completed), or about 6 when an end-time timer has to be
+// cancelled and re-armed. So 500 syncs is roughly 2,000-3,000 events: well
+// under the server's 10,240-event warning and far from its 51,200 limit. At
+// the 5-minute poll floor, that is one hand-over every 1.7 days or so.
+//
+// It is not the only trigger. The server's own suggestion also counts,
+// because the server measures history in bytes, which a count of signals
+// cannot see.
+const continueAsNewAfterSyncs = 500
+```
+
+The counter, in `lifecycleState` directly below `amendments`, so the two sit
+side by side:
+
+```go
+	// syncCount is how many sync signals THIS RUN has received. It measures
+	// the notebook, not the wildfire: it decides when this run's history is
+	// long enough to hand over, so every new run must start it at zero.
+	//
+	// Deliberately NOT carried by ContinueAsNew, unlike amendments just above.
+	// Both are ints that only go up. They belong in different buckets because
+	// of what they mean, not how they look.
+	syncCount int
+```
+
+And the increment, as the first line of the `case gotSync:` in `wait()`'s
+`switch` — the one after `sel.Select`:
+
+```go
+	case gotSync:
+		// Count every sync, changed or not. The unchanged ones are the ones
+		// that pile up in history, so they must count toward the hand-over.
+		s.syncCount++
+```
+
+**It must come before the fingerprint check.** That check returns early for
+every sync that carries no change, which is nearly all of them. Put the
+increment below it and the counter counts only real amendments — a few a month —
+while the history quietly fills to its limit.
+
+Counting syncs rather than time has a second benefit: the limit tracks history
+size whatever `POLL_INTERVAL` is. At a 15-minute poll the hand-overs come less
+often, which is right, because the history fills more slowly.
+
+#### readyToContinue
+
+Below `track()`:
+
+```go
+// readyToContinue reports whether this run should hand over to a fresh one
+// now. Both questions must be answered yes:
+//
+//  1. Is the notebook thick enough? Either this run has received
+//     continueAsNewAfterSyncs sync signals, or the server suggests it. The
+//     server's hint matters because it measures history in bytes, and every
+//     sync carries a whole TFR snapshot.
+//
+//  2. Is the doormat empty? A signal that has arrived but not been read is
+//     lost when the run ends: it stays behind in this run's history. So with
+//     anything waiting, the answer is "not yet". The caller goes round once
+//     more, wait() handles the signal straight away, and we ask again.
+//
+// Every input is replay-safe. syncCount is rebuilt from the signals in
+// history. The server's hint is read from the WorkflowTaskStarted event. The
+// mailbox lengths depend only on which signals history says have arrived.
+func (s *lifecycleState) readyToContinue() bool {
+	// Question 1: is the notebook thick enough?
+	reachedLimit := s.syncCount >= continueAsNewAfterSyncs
+	serverSuggests := workflow.GetInfo(s.ctx).GetContinueAsNewSuggested()
+
+	if !reachedLimit && !serverSuggests {
+		return false
+	}
+
+	// Question 2: is the doormat empty?
+	waitingSyncs := s.syncCh.Len()
+	waitingRemovals := s.removedCh.Len()
+
+	if waitingSyncs > 0 || waitingRemovals > 0 {
+		s.log.Info("ready to continue, but signals are waiting; handling them first",
+			"notam_id", s.notamID,
+			"waiting_syncs", waitingSyncs,
+			"waiting_removals", waitingRemovals)
+		return false
+	}
+
+	return true
+}
+```
+
+There are two triggers because they see different things. The count is
+predictable and easy to test. `GetContinueAsNewSuggested()` is the server's own
+view, which includes bytes. And the hint is replay-safe: the SDK reads it from
+the `WorkflowTaskStarted` event, so a replay sees exactly the answer the
+original run saw.
+
+**Why not empty the mailboxes right here?** With `ReceiveAsync` you could — and
+this method would then have to repeat everything `wait()` does with a signal:
+the fingerprint check, the region check, the update, the removal. Going round the
+loop once more reuses `wait()`, which returns straight away because the signal is
+already waiting. Nothing is written twice.
+
+**And a signal that arrives just after the check?** The check and the hand-over
+happen in one workflow task — one slice of work that nothing can interrupt. If a
+signal reaches the server while that task is completing, the server refuses to
+close the run, because there are events the code has not been shown. The worker
+gets a fresh task including the signal, the code replays, `Len()` now says 1,
+and the gate says not yet. The race is covered on the server's side.
+
+When a run *does* end with signals unread, the SDK only logs a warning —
+`"Workflow has unhandled signals"` — and they are gone. That is what the doormat
+check is for.
+
+#### The hand-over
+
+Below `readyToContinue`:
+
+```go
+// continueAsNew ends this run and starts a fresh one under the same workflow
+// id, with the TFR's story so far as the new run's input.
+//
+// The note is built from the CURRENT state, never from this run's own input:
+// the snapshot may have been amended since this run started, and postedSteps
+// and amendments have grown. Anything about the notebook rather than the
+// wildfire, above all syncCount, is left off so that it resets.
+//
+// Returning the error is the hand-over. Temporal records it as this run's
+// ending, then starts the next run with the note.
+func (s *lifecycleState) continueAsNew() error {
+	// Step 1: write the note: page one of the new notebook.
+	note := activities.LifecycleInput{
+		NotamID: s.notamID,
+
+		// The CURRENT snapshot, with every amendment applied. Passing the
+		// snapshot this run started with would roll the TFR back.
+		Snapshot: s.snapshot,
+
+		// Filled in, so the new run takes the continued-run branch at the
+		// top of TFRLifecycleWorkflow and goes straight to track().
+		Continued: &activities.ContinuedState{
+			RootMessageID: s.rootMessageID,
+			PostedSteps:   s.postedSteps,
+			Amendments:    s.amendments, // travels WITH PostedSteps
+		},
+	}
+
+	// Step 2: one line in the log, so a live run shows why it handed over.
+	s.log.Info("continuing as new",
+		"notam_id", s.notamID,
+		"syncs_this_run", s.syncCount,
+		"history_length", workflow.GetInfo(s.ctx).GetCurrentHistoryLength(),
+		"amendments", s.amendments,
+		"posted_steps", len(s.postedSteps))
+
+	// Step 3: hand over. The workflow type is the registered NAME, the same
+	// wire-format string the poller starts it with, rather than the Go
+	// function, so both kinds of run are unmistakably the same workflow type.
+	return workflow.NewContinueAsNewError(s.ctx,
+		activities.LifecycleWorkflowType, note)
+}
+```
+
+And the gate is asked at the top of `track()`'s loop, before the deadline is
+computed:
+
+```go
+func (s *lifecycleState) track() error {
+	for {
+		// Step 0: hand over to a fresh run if this one's history is long
+		// enough. Asked here, at the top of the loop, because this is the one
+		// quiet point (no post in flight, no timer armed), and it is exactly
+		// where a continued run picks up.
+		if s.readyToContinue() {
+			return s.continueAsNew()
+		}
+
+		// Recompute from the CURRENT snapshot on every pass. This one line is
+		// what makes an amendment take effect: a zero deadline means "arm no
+		// timer", a real one means "arm a timer from this moment".
+		var deadline time.Time
+```
+
+`track()`'s doc comment gains one more return value: *"or a ContinueAsNewError
+when this run hands over to a fresh one."*
+
+- **Passing `s.postedSteps` straight in is safe.** `NewContinueAsNewError`
+  encodes its arguments the moment it is called, so nothing that happens to the
+  map afterwards can change the note. And `encoding/json` writes map keys in
+  sorted order, so the note's bytes come out the same every time.
+- **The error travels back up unwrapped**, through `track()` and out of
+  `TFRLifecycleWorkflow`. The SDK finds it with `errors.As`, so wrapping it with
+  `%w` would survive, but there is no reason to.
+
+### Runs already in flight
+
+This is Part 9's trap again, from a different direction. There, the code read
+worker-local state. Here, **the code itself changed**.
+
+When the worker restarts with this code, every running lifecycle workflow is
+replayed from page one under the new rules. A TFR that had been tracked for a
+week before the deploy has some 2,000 syncs in its history. Replay counts along,
+reaches 500, and the new checklist says *switch notebooks here* — at a point
+where the diary says the assistant carried on waiting. The assistant freezes.
+
+That is a non-determinism error, and with Go's default `WorkflowPanicPolicy`
+the workflow does not fail: it gets **stuck**, retrying a workflow task that can
+never succeed, posting nothing and never ending.
+
+| Run | Safe? |
+|---|---|
+| Started **after** the deploy | ✅ always — every input to the gate comes from its own history |
+| Started before, fewer than 500 syncs so far | ✅ the limit is never reached at an old point |
+| Started before, **500 or more** syncs | ❌ |
+| Started before, with the server's hint already `true` somewhere in its history | ❌ the hint is read from old events, and they say "suggested" |
+
+**Raising** the limit later is safe for runs in flight — the higher limit is
+never reached at a point where an old run carried on. **Lowering** it is not.
+
+On the in-memory dev server, clear the old runs out before starting the new
+worker:
+
+```
+temporal workflow terminate \
+  --query 'WorkflowType = "TFRLifecycleWorkflow" AND ExecutionStatus = "Running"' \
+  --reason "deploying ContinueAsNew"
+```
+
+The next poll recreates each one through `SignalWithStart`. As brand-new
+workflows they announce again, which under `make dry-run` reaches nobody. In
+production it would re-announce every tracked TFR, and the real tool is
+**versioning**: `workflow.GetVersion` marks a change in history so that old runs
+keep replaying the old path and only new runs take the new one. That is not one
+of this tutorial's twelve parts. It is in `TODO.md`, under "Concepts to
+revisit", with a way to reproduce the failure first.
+
+Static analysis will not catch this. `workflowcheck` finds code that is
+non-deterministic *in itself* — `time.Now()`, a goroutine, a file read — and
+there is none here. The new code is only *different* from the code that wrote
+the old histories, and the tool that compares the two is the replayer,
+`worker.NewWorkflowReplayer`, fed real saved histories. That is Part 12
+territory.
+
+### Who still finds it
+
+Anything that reaches a lifecycle workflow by its **workflow id** follows it into
+the new run. Anything holding a **run id** would be left talking to the closed
+one. It is a desk phone versus someone's mobile: ring the TFR 6/5408 desk and you
+reach whoever is on shift; ring last week's person's mobile and you reach someone
+who has gone home.
+
+| Caller | Finds it by | After a hand-over |
+|---|---|---|
+| `EnsureLifecycle` → `SignalWithStartWorkflow` | workflow id | ✅ signals the open run; starts one only when none is open |
+| `ReconcileRemovals` → `SignalWorkflow(ctx, wfID, "", …)` | workflow id, empty run id | ✅ the SDK: *"if empty string then it will pick the running execution of that workflow ID"* |
+| `runningLifecycleIDs` | workflow type + `Running` | ✅ old runs are `ContinuedAsNew`; the new run has the same type because the hand-over passes it by name |
+| the idempotency key, `s.workflowID + ":" + key` | workflow id | ✅ the same in every run |
+| `EnsureLifecycleOutput.RunID` | — | ⚠️ goes stale after a hand-over, but nothing reads it |
+
+**No code changes.** Two moments are worth thinking through anyway.
+
+**The hand-over instant.** Could a poll land between "old run closed" and "new
+run started", find nothing open under the id, and have `SignalWithStart` start a
+fresh *first* run — empty `postedSteps`, so a second announcement? No:
+ContinueAsNew is atomic. The outgoing shift hands the receiver straight to the
+incoming one, and the phone never rings out. A signal arriving while the
+hand-over task completes is refused as above; one arriving just after lands in
+the new run's mailbox.
+
+**The list running behind.** `runningLifecycleIDs` reads Temporal's visibility
+store, which lags. Just after a hand-over it may still show the old run as
+`Running` — the signal goes by workflow id and reaches the new run anyway — or
+not yet show the new one, in which case that TFR simply is not reconciled this
+round. That is the safe direction.
+
+**Direct calls by workflow id always reach the current run. Lists go through
+visibility and can lag. Code that reads a list should be safe when the list is a
+little stale** — and this code already is.
+
+### Testing across a run boundary
+
+Every test before this part ran inside a single run, so none of them could see
+what the note forgets. `TestWaitSyncRevertedAmendment` exercises exactly the
+key logic the counter bug breaks, but never crosses a boundary.
+
+The test environment does not start run 2 for you. When the workflow returns its
+`ContinueAsNewError`, the environment stops and reports it as the workflow's
+error — wrapped in a `WorkflowExecutionError`, with the note inside it already
+encoded as payloads. So the test plays Temporal's part. It is like checking a
+relay hand-off by standing in the zone yourself, taking the baton from runner 1
+and giving it to runner 2:
+
+1. run 1 in one environment, until it hands over;
+2. take the note out of the error;
+3. start run 2 in a **fresh** environment, with the note as its input.
+
+#### Reading the note
+
+In the helpers section of `lifecycle_test.go`, with `go.temporal.io/sdk/converter`
+and `go.temporal.io/sdk/workflow` added to the imports:
+
+```go
+// noteFrom reads the note a run handed over with ContinueAsNew: the input its
+// successor would be started with.
+//
+// The test environment does not start the next run itself. It stops, and
+// reports the hand-over as the workflow's error (a ContinueAsNewError inside a
+// WorkflowExecutionError) with the note encoded inside it. This digs the note
+// out and decodes it, the same way Temporal does before calling the workflow
+// function again.
+func noteFrom(t *testing.T, err error) activities.LifecycleInput {
+	t.Helper()
+
+	// Step 1: the run must actually have handed over. Any other ending (nil,
+	// or a real failure) means the gate never opened.
+	var canErr *workflow.ContinueAsNewError
+	if !errors.As(err, &canErr) {
+		t.Fatalf("the run should have continued as new, but ended with: %v", err)
+	}
+
+	// Step 2: it must hand over to the same workflow type, by its registered
+	// name. Handing over to any other name would start a different workflow.
+	if canErr.WorkflowType.Name != activities.LifecycleWorkflowType {
+		t.Fatalf("continued as %q, want %q",
+			canErr.WorkflowType.Name, activities.LifecycleWorkflowType)
+	}
+
+	// Step 3: decode the note from its payloads, with the same converter the
+	// test environment uses unless told otherwise.
+	var note activities.LifecycleInput
+	dc := converter.GetDefaultDataConverter()
+	if err := dc.FromPayloads(canErr.Input, &note); err != nil {
+		t.Fatalf("decode the note: %v", err)
+	}
+
+	return note
+}
+```
+
+Decoding the note, rather than trusting a Go value, puts it through the same JSON
+round trip it gets in production. A struct field with a missing or misspelt tag
+shows up here as a missing value.
+
+#### The test
+
+The story, on the wildfire fixture — no end time, starting at 5 NM:
+
+```
+run 1:  announce (5 NM)  → amend to 12 → amend to 20 → hand over
+run 2:  ............................................ amend to 12 → removed
+```
+
+| Check | Catches |
+|---|---|
+| **3** "TFR updated" messages in total | the counter bug |
+| the third reads **"shrank from 20 to 12"** | run 2 starting from the *original* 5 NM snapshot — it would read "grew from 5 to 12" |
+| exactly **one** announcement | a continued run re-running step 1 |
+| every follow-up replies to **1001** | `rootMessageID` not carried |
+
+Two details. **One recorder is shared by both runs**: it stands in for one
+Telegram channel, so message ids carry on across the boundary as they do in real
+life. And **the hand-over is triggered with `env.SetContinueAsNewSuggested(true)`**
+— pretending the server has said the history is long — rather than by sending
+500 syncs. One unchanged sync is sent at the same moment, because the gate is only
+asked at the top of the loop, and the loop only goes round when something wakes
+`wait()`.
+
+```go
+// --- across a run boundary -------------------------------------------------
+
+// A long-lived TFR hands over to a fresh run with ContinueAsNew, carrying its
+// story on a note. Every test before this one ran inside a single run, so none
+// of them could see what the note forgets.
+//
+// The story: announced at 5 NM, amended to 12 and then 20, hand-over, then
+// amended back to 12 and removed. Across both runs there must be exactly one
+// announcement, three updates and one cancellation, all threaded under the
+// announcement. The third update must describe 20 -> 12, which proves run 2
+// started from the CURRENT snapshot and not the original one.
+func TestLifecycleContinueAsNew(t *testing.T) {
+	// One recorder for both runs. It stands in for one Telegram channel, so
+	// message ids carry on across the boundary as they would in real life.
+	rec := newRecorder()
+
+	entry := faa.ListEntry{
+		NotamID: "6/5678", Type: "HAZARDS", Facility: "ZDV", State: "CO",
+		Description: "15NM W of Fort Collins, CO, Tuesday, September 22, 2026 UTC",
+	}
+
+	tfr := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+
+	// A FRESH copy of the fixture per amendment, as in the reverted-amendment
+	// test, so Changes() never diffs a TFR against itself.
+	withRadius := func(nm float64) *faa.TFR {
+		amended := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+		amended.Areas[0].Shapes[0].RadiusNM = nm
+		return amended
+	}
+
+	snapshotOf := func(amended *faa.TFR) activities.TFRSnapshot {
+		return activities.TFRSnapshot{
+			TFR:         amended,
+			FingerPrint: amended.Fingerprint(),
+		}
+	}
+
+	// The premise. "Shrank from 20 to 12" only proves the snapshot was
+	// carried if the ORIGINAL radius is something other than 20.
+	if r := tfr.Areas[0].Shapes[0].RadiusNM; r != 5 {
+		t.Fatalf("fixture radius is %v NM; this test assumes it starts at 5", r)
+	}
+
+	// ===== Run 1: announce, two amendments, hand over =======================
+
+	var suite1 testsuite.WorkflowTestSuite
+	env1 := suite1.NewTestWorkflowEnvironment()
+	rec.register(env1)
+
+	// Already burning when first seen, so there is no ACTIVE transition.
+	env1.SetStartTime(tfr.Start.Add(7 * 24 * time.Hour))
+
+	// Day 1: the first amendment.
+	env1.RegisterDelayedCallback(func() {
+		env1.SignalWorkflow(activities.SignalSync, snapshotOf(withRadius(12)))
+	}, 1*24*time.Hour)
+
+	// Day 2: the second amendment. 20 NM is the state run 1 hands over in.
+	env1.RegisterDelayedCallback(func() {
+		env1.SignalWorkflow(activities.SignalSync, snapshotOf(withRadius(20)))
+	}, 2*24*time.Hour)
+
+	// Day 3: the server says the history is getting long. The gate is only
+	// asked at the top of the loop, so an unchanged sync (still 20 NM) wakes
+	// wait() and lets the loop go round to ask it.
+	env1.RegisterDelayedCallback(func() {
+		env1.SetContinueAsNewSuggested(true)
+		env1.SignalWorkflow(activities.SignalSync, snapshotOf(withRadius(20)))
+	}, 3*24*time.Hour)
+
+	env1.ExecuteWorkflow(TFRLifecycleWorkflow, lifecycleInput(tfr))
+
+	// Fails the test unless run 1 handed over to the lifecycle workflow.
+	note := noteFrom(t, env1.GetWorkflowError())
+
+	// --- checkpoint: what run 1 posted, and what it wrote on the note ---------
+	//
+	// If the final assertions fail, these say which side of the boundary
+	// the problem is on.
+
+	if rec.count() != 3 {
+		t.Fatalf("run 1 posted %d messages, want 3 (announcement, 2 updates)",
+			rec.count())
+	}
+
+	if note.Continued == nil {
+		t.Fatal("the note has no Continued section, so run 2 would think it " +
+			"is a first run and announce again")
+	}
+
+	if note.Continued.Amendments != 2 {
+		t.Errorf("note carries amendments = %d, want 2",
+			note.Continued.Amendments)
+	}
+
+	if note.Continued.RootMessageID != 1001 {
+		t.Errorf("note carries root message id %d, want the announcement's 1001",
+			note.Continued.RootMessageID)
+	}
+
+	for _, key := range []string{"new", "updated:1", "updated:2"} {
+		if _, ok := note.Continued.PostedSteps[key]; !ok {
+			t.Errorf("note's postedSteps is missing %q", key)
+		}
+	}
+
+	if r := note.Snapshot.TFR.Areas[0].Shapes[0].RadiusNM; r != 20 {
+		t.Errorf("note carries a %v NM snapshot, want the current 20 NM", r)
+	}
+
+	// ===== Run 2: start from the note, one more amendment, removal ==========
+
+	var suite2 testsuite.WorkflowTestSuite
+	env2 := suite2.NewTestWorkflowEnvironment()
+	rec.register(env2)
+
+	// Run 2 begins where run 1 left off in time: 7 days, plus 3 days of run 1.
+	env2.SetStartTime(tfr.Start.Add(10 * 24 * time.Hour))
+
+	// Day 1 of run 2: the third amendment, back down to 12 NM.
+	env2.RegisterDelayedCallback(func() {
+		env2.SignalWorkflow(activities.SignalSync, snapshotOf(withRadius(12)))
+	}, 1*24*time.Hour)
+
+	// Day 2 of run 2: no end time on this fixture, so a removal is the way out.
+	env2.RegisterDelayedCallback(func() {
+		env2.SignalWorkflow(activities.SignalRemoved,
+			activities.RemovalInfo{Reason: "fire contained"})
+	}, 2*24*time.Hour)
+
+	// The note IS the input. This is the step Temporal performs for real.
+	env2.ExecuteWorkflow(TFRLifecycleWorkflow, note)
+
+	if err := env2.GetWorkflowError(); err != nil {
+		t.Fatalf("run 2 returned an error: %v", err)
+	}
+
+	// --- the assertions this test exists for --------------------------------
+
+	// The camera bug: reset amendments, and the third update reuses
+	// "updated:1", finds it already posted, and is silently dropped.
+	if got := rec.countContaining("TFR updated"); got != 3 {
+		t.Errorf("got %d update messages across both runs, want 3. A missing "+
+			"third means run 2 reused an old post key: amendments was not "+
+			"carried alongside postedSteps", got)
+	}
+
+	// The snapshot: run 2 must diff against 20 NM, the state it inherited.
+	if rec.countContaining("area shrank from 20 to 12 NM radius") != 1 {
+		t.Error("want exactly one update reading 'shrank from 20 to 12'. " +
+			"None at all means it was dropped (see the update count above). " +
+			"'grew from 5 to 12' instead would mean run 2 started from the " +
+			"ORIGINAL snapshot rather than the current one")
+	}
+
+	// Steps 1 and 2 must never run again in a continued run.
+	if got := rec.countContaining("New TFR"); got != 1 {
+		t.Errorf("got %d announcements, want 1: a continued run must not "+
+			"announce again", got)
+	}
+
+	if rec.count() != 5 {
+		t.Fatalf("got %d messages across both runs, want 5 "+
+			"(announcement, 3 updates, cancelled)", rec.count())
+	}
+
+	// Every follow-up, in both runs, threads under the one announcement.
+	for i, p := range rec.posted[1:] {
+		if p.ReplyTo != 1001 {
+			t.Errorf("follow-up %d replied to %d, want the root id 1001",
+				i+1, p.ReplyTo)
+		}
+	}
+
+	// The post keys, in order. Same workflow id across both runs, so the
+	// prefix is the same; only the step part matters here.
+	wantKeys := []string{":new", ":updated:1", ":updated:2", ":updated:3", ":cancelled"}
+	for i, want := range wantKeys {
+		if got := rec.posted[i].IdempotencyKey; !strings.HasSuffix(got, want) {
+			t.Errorf("message %d has key %q, want one ending %q", i+1, got, want)
+		}
+	}
+
+	for i, p := range rec.posted {
+		t.Logf("message %d (reply_to %d, key %q):\n%s",
+			i+1, p.ReplyTo, p.IdempotencyKey, p.Text)
+	}
+}
+```
+
+The log shows both sides of the boundary:
+
+```
+continuing as new             ... syncs_this_run 3 history_length 0 amendments 2 posted_steps 3
+continued from a previous run ... root_message_id 1001 amendments 2 posted_steps 3
+TFR amended ... changes [area shrank from 20 to 12 NM radius] message_id 1004
+```
+
+`history_length 0` is not a bug: the test environment keeps no real history, so
+`GetCurrentHistoryLength()` returns 0 unless a test sets it.
+
+#### Break it on purpose
+
+Two habits first. **Save the file** — Go reads what is on disk, not what is in
+your editor. And **add `-count=1`** whenever you are deliberately breaking
+something. Without it, Go may hand you a cached pass from before your change; the
+tell is `(cached)` where a duration should be, and timestamps from an earlier
+run.
+
+```
+go test ./internal/workflows/ -run TestLifecycleContinueAsNew -v -count=1
+```
+
+**Break A: run 2 does not read the counter.** Comment out
+`s.amendments = in.Continued.Amendments` in the continued branch:
+
+```
+got 2 update messages across both runs, want 3. A missing third means run 2 reused an old post key ...
+want exactly one update reading 'shrank from 20 to 12'. None at all means it was dropped ...
+got 4 messages across both runs, want 5 (announcement, 3 updates, cancelled)
+```
+
+The checkpoint passes — the note was right — so the problem is on run 2's side.
+Run 2's log shows the bug happening:
+
+```
+continued from a previous run ... amendments 0 posted_steps 3
+step already posted; skipping ... key updated:1 message_id 1002
+TFR amended ... changes [area shrank from 20 to 12 NM radius] message_id 1002
+```
+
+The workflow logs a successful amendment, with the message id of run 1's *first*
+update. That is the silent failure from [The counter bug](#the-counter-bug), made
+visible.
+
+**Break B: run 1 does not write it.** Put Break A back, and comment out
+`Amendments: s.amendments,` in `continueAsNew` instead. The same three failures,
+plus one more from the checkpoint, printed before run 2 has even started:
+
+```
+note carries amendments = 0, want 2
+```
+
+Same symptom, different first line, and the first line says which side broke.
+Notice, too, the two log lines either side of the hand-over: `continuing as new
+... amendments 2`, then `continued from a previous run ... amendments 0`. Each is
+true about its own run. On their own they show that something was lost, not
+where. Only the checkpoint, which decodes the note itself, says the value was
+lost *in the note*.
+
+Put both lines back, and run everything:
+
+```
+go test ./... -count=1
+```
+
+### Run it for real
+
+Two temporary edits, so that a hand-over happens in minutes rather than 1.7
+days, and on a day with something to track:
+
+```go
+// internal/workflows/lifecycle.go
+const continueAsNewAfterSyncs = 3 // TEMP for the Part 11 live run: put back to 500
+
+// internal/filter/filter.go: only if Colorado has no TFRs today (see below)
+const TargetState = "TX" // TEMP for the Part 11 live run: put back to "CO"
+```
+
+Then three terminals:
+
+```
+temporal server start-dev                 # fresh: no old runs to replay
+make dry-run FILTER_MODE=state            # the variable goes AFTER the target
+make schedule
+make schedule-trigger; sleep 3
+make schedule-trigger; sleep 3
+make schedule-trigger
+```
+
+A fresh in-memory server also settles [Runs already in flight](#runs-already-in-flight):
+there is nothing for the new code to replay.
+
+| Poll | What reaches the lifecycle workflow | `syncCount` |
+|---|---|---|
+| 1 | `SignalWithStart` starts it **and** delivers a sync | 1 |
+| 2 | a sync | 2 |
+| 3 | a sync, then the gate opens at the top of the loop | 3 → hand-over |
+
+The schedule's own five-minute firing counts as a poll too, so the hand-over may
+come one trigger early.
+
+#### What it looks like
+
+Six Texas TFRs on 2026-11-24. For one of them, trimmed to the lines that matter:
+
+```
+announced TFR ... tfr-6_7165 ... before_start false
+waiting for the TFR to end ... duration 100h24m59s
+sync carries no change ...
+sync carries no change ...
+sync carries no change ...
+continuing as new ... syncs_this_run 3 history_length 23 amendments 0 posted_steps 1
+continued from a previous run ... RunID 2ee3ebec-… root_message_id 1002 amendments 0 posted_steps 1
+waiting for the TFR to end ... duration 100h24m54s
+```
+
+```
+temporal workflow list --query 'WorkflowType = "TFRLifecycleWorkflow"'
+```
+
+```
+      Status      WorkflowId          Type            StartTime
+  Running         tfr-5_6914  TFRLifecycleWorkflow  5 minutes ago
+  Running         tfr-5_3678  TFRLifecycleWorkflow  5 minutes ago
+  Running         tfr-5_3679  TFRLifecycleWorkflow  5 minutes ago
+  Running         tfr-6_2478  TFRLifecycleWorkflow  5 minutes ago
+  Running         tfr-6_7165  TFRLifecycleWorkflow  5 minutes ago
+  Running         tfr-6_8989  TFRLifecycleWorkflow  5 minutes ago
+  ContinuedAsNew  tfr-5_6914  TFRLifecycleWorkflow  5 minutes ago
+  ContinuedAsNew  tfr-5_3678  TFRLifecycleWorkflow  5 minutes ago
+  ContinuedAsNew  tfr-5_3679  TFRLifecycleWorkflow  5 minutes ago
+  ContinuedAsNew  tfr-6_2478  TFRLifecycleWorkflow  5 minutes ago
+  ContinuedAsNew  tfr-6_7165  TFRLifecycleWorkflow  5 minutes ago
+```
+
+| You see | It proves |
+|---|---|
+| `ContinuedAsNew` and `Running` rows under one workflow id | the hand-over happened, and the id survived it |
+| `root_message_id 1002` for `6_7165`, `1003` for `6_2478`, … | each TFR carried its **own** thread root |
+| no `announced TFR` after any hand-over | continued runs skip steps 1 and 2 |
+| `duration 100h24m54s`, seconds shorter than before | the current snapshot, end time included, was carried |
+| the next poll's syncs landing on the new run ids | the poller follows the workflow id, not the run id |
+| the new runs going straight to waiting | **`syncCount` reset.** Carried at 3, each new run would have handed over again the instant it started |
+| `TimerID 5` in a new run, after `TimerID 20` in the old one | a new history numbers everything from scratch |
+| `history_length 23`, but `18` for `5_6914`, which has no end time | the timer cancel-and-re-arm events from [Counting syncs](#counting-syncs) |
+
+The new run's **Input**, in the web UI at http://localhost:8233, shows the note
+itself, `"continued"` section and all. The old run's history ends in a
+`WorkflowExecutionContinuedAsNew` event that links to it.
+
+**`tfr-6_8989` has only a `Running` row.** It does not start until Thursday, so
+it is still in the start-wait — which never reads `syncCh`. Its syncs are sitting
+unread in the mailbox, and it never reaches the gate. That is the WAIT 1 entry in
+`TODO.md`, seen live.
+
+#### Three things that went wrong the first time
+
+All three are silent: nothing errors, things just do not happen.
+
+1. **`FILTER_MODE=state make dry-run` was ignored.** The worker's very first line
+   said `"filter_mode":"front_range"`. `.env` sets `FILTER_MODE` (`env.example`
+   does), and an `include`d file's assignments beat the environment — the same
+   trap as `POLL_INTERVAL` in Part 10. Put the variable after the target, and
+   always read the `worker starting` line.
+2. **Three triggers in one second made one poll.** Scheduled workflows are named
+   `tfr-poll-<time>`, to the second. Three triggers within the same second
+   share one workflow id, and only the first starts. Part 10 is right that a
+   manual run cannot collide with a scheduled one; two manual ones can. Hence
+   the `sleep 3`.
+3. **Colorado had no TFRs.** `list_size 57 matches 0`. State mode compares
+   against one constant, `TargetState`, hence the second temporary edit.
+   `go run ./cmd/tfrcheck -mode state` previews what would match. Prefer a TFR
+   whose announcement says *"Status: In effect now"* over one that says
+   *"Starts: …"* — one that has not started yet will not hand over.
+
+#### Put it back
+
+Undo both temporary edits, then:
+
+```
+git grep -n "TEMP for the Part 11"        # should print nothing
+go test ./... -count=1
+```
+
+Stop the worker, then the dev server. The in-memory server takes every run and
+the schedule with it.
+
+### Check your work
+
+1. `TestLifecycleContinueAsNew` passes with `-count=1`, and its log shows
+   `continuing as new`, then `continued from a previous run ... amendments 2`.
+2. Comment out `s.amendments = in.Continued.Amendments`: the test reports **2**
+   updates, not 3. If it still passes, you are looking at a cached result, or an
+   unsaved file.
+3. Comment out `Amendments:` on the note instead: `note carries amendments = 0`
+   is the **first** failure.
+4. Live: a `ContinuedAsNew` row and a `Running` row under one workflow id, and no
+   second `announced TFR` for it.
+5. A new run does not hand over again on its first pass. If it does, `syncCount`
+   is being carried.
+6. After the live run, `continueAsNewAfterSyncs` reads `500` and `TargetState`
+   reads `"CO"`.
 
 ---
 

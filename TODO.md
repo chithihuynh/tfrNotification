@@ -411,10 +411,14 @@ Not bugs to fix now — they are what the remaining parts are for.
   already been published, so a retry can duplicate a message. The
   `IdempotencyKey` field on `PostMessageInput` is currently always `""`.
 
-- [ ] **History grows without bound** — Part 11
+- [x] **History grows without bound** — Part 11
 
   A TFR amended daily for months accumulates events forever. Needs
   `ContinueAsNew`.
+
+  Done: the lifecycle workflow hands over to a fresh run after 500 syncs, or
+  when the server suggests it. Tested across a run boundary
+  (`TestLifecycleContinueAsNew`) and seen live on 2026-11-24.
 
 - [ ] **The region re-check is a replay hazard** — Part 9
 

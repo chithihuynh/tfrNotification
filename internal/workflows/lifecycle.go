@@ -362,7 +362,8 @@ func (s *lifecycleState) continueAsNew() error {
 		// snapshot this run started with would roll the TFR back.
 		Snapshot: s.snapshot,
 
-		// Filled in, so the new run knows it is a continuation (4c).
+		// Filled in, so the new run takes the continued-run branch at the
+		// top of TFRLifecycleWorkflow and goes straight to track().
 		Continued: &activities.ContinuedState{
 			RootMessageID: s.rootMessageID,
 			PostedSteps:   s.postedSteps,
