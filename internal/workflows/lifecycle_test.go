@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/workflow"
 
 	"github.com/chithihuynh/tfrNotification/internal/activities"
 	"github.com/chithihuynh/tfrNotification/internal/faa"
@@ -1087,7 +1089,7 @@ func TestWaitSyncRevertedAmendment(t *testing.T) {
 
 }
 
-// --- helpers ---------------------------------------------------------------
+// --- helpers -------------------------------------------------------------
 
 // lifecycleInput builds the workflow input for a parsed fixture.
 func lifecycleInput(tfr *faa.TFR) activities.LifecycleInput {
@@ -1098,6 +1100,42 @@ func lifecycleInput(tfr *faa.TFR) activities.LifecycleInput {
 			FingerPrint: tfr.Fingerprint(),
 		},
 	}
+}
+
+// noteFrom reads the note a run handed over with ContinueAsNew: the input its
+// successor would be started with.
+//
+// The test environment does not start the next run itself. It stops, and
+// reports the hand-over as the workflow's error (a ContinueAsNewError inside a
+// WorkflowExecutionError) with the note encoded inside it. This digs the note
+// out and decodes it, the same way Temporal does before calling the workflow
+// function again.
+func noteFrom(t *testing.T, err error) activities.LifecycleInput {
+	t.Helper()
+
+	// Step 1: the run must actually have handed over. Any other ending (nil,
+	// or a real failure) means the gate never opened.
+	var canErr *workflow.ContinueAsNewError
+	if !errors.As(err, &canErr) {
+		t.Fatalf("the run should have continued as new, but ended with: %v", err)
+	}
+
+	// Step 2: it must hand over to the same workflow type, by its registered
+	// name. Handing over to any other name would start a different workflow.
+	if canErr.WorkflowType.Name != activities.LifecycleWorkflowType {
+		t.Fatalf("continued as %q, want %q",
+			canErr.WorkflowType.Name, activities.LifecycleWorkflowType)
+	}
+
+	// Step 3: decode the note from its payloads, with the same converter the
+	// test environment uses unless told otherwise.
+	var note activities.LifecycleInput
+	dc := converter.GetDefaultDataConverter()
+	if err := dc.FromPayloads(canErr.Input, &note); err != nil {
+		t.Fatalf("decode the note: %v", err)
+	}
+
+	return note
 }
 
 // loadTFR parses a fixture from the faa package's testdata directory.

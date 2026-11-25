@@ -202,6 +202,56 @@ looking them up.
   may legitimately happen twice, and about the difference between detecting
   sameness and naming an occurrence.
 
+- [ ] **Versioning a change for runs already in flight** — Part 11
+
+  Not covered by the tutorial's twelve parts. Flagged in Part 11, Piece 5e.
+
+  Part 11's continue-as-new gate is a **new branch in workflow code**. A run that
+  started before the deploy, and already has 500+ syncs (or a history where the
+  server's hint was already `true`), replays with the new code. The new code
+  reaches the limit at a point where the history says the run carried on. That
+  is the Part 9 trap again: a nondeterminism error, and a workflow that is
+  **stuck** retrying rather than failed.
+
+  On the in-memory dev server the answer was "terminate the old lifecycle
+  runs". In production that would re-announce every tracked TFR. Temporal's
+  real tool is `workflow.GetVersion`
+  ([`workflow/workflow.go:468`](/home/chi/go/pkg/mod/go.temporal.io/sdk@v1.29.1/workflow/workflow.go#L468)).
+  It records a marker in history, so old runs replay down the old path and new
+  runs take the new one.
+
+  **What to do when you get there:**
+
+  1. Reproduce it first. Run a lifecycle workflow on the pre-Part-11 code
+     (`git stash` or a branch), send it more syncs than the limit (lower
+     `continueAsNewAfterSyncs` temporarily), then start the new worker and watch
+     the workflow task fail in `temporal workflow show`.
+  2. Catch the same failure in a test: save that history with
+     `temporal workflow show --output json` and replay it against the new code
+     with `worker.NewWorkflowReplayer`
+     ([`worker/worker.go:259`](/home/chi/go/pkg/mod/go.temporal.io/sdk@v1.29.1/worker/worker.go#L259)).
+     Overlaps with Part 12.
+  3. Wrap the gate in `track()` with `GetVersion` and check that the replay
+     test now passes.
+
+  **The questions to be able to answer:**
+
+  - Which runs are at risk from this deploy, and which are always safe? Why
+    does the answer depend on what the history contains, not on when the code
+    changed?
+  - Why does the failure leave the workflow stuck rather than failed? (Look at
+    `WorkerOptions.WorkflowPanicPolicy` and its default,
+    [`internal/worker.go:273`](/home/chi/go/pkg/mod/go.temporal.io/sdk@v1.29.1/internal/worker.go#L273).)
+  - An old run pinned to the old path never continues. What happens to it
+    eventually, and does that bring back the problem Part 11 solved?
+  - Could you gate on `workflow.GetInfo(ctx).WorkflowStartTime` against a
+    deploy date instead? Is that replay-safe? What does `GetVersion` do that it
+    cannot?
+
+  Related: [[the determinism trap]] (Part 9). Same rule, a different way to
+  break it. There the code read worker-local state; here the code itself
+  changed.
+
 ---
 
 ## Worth thinking about
