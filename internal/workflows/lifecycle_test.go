@@ -188,6 +188,130 @@ func TestLifecycleFullHappyPath(t *testing.T) {
 	}
 }
 
+// --- a postponed start ------------------------------------------------------
+
+// The game is postponed a day. Two days after the announcement the FAA amends
+// the TFR: start and end both move 24 hours later. The workflow must say so
+// when the amendment arrives, and must NOT announce the TFR as active at the
+// original kickoff, only at the new one.
+//
+// Counting messages cannot catch this. The broken order (ACTIVE early, then a
+// late UPDATED) has the same four messages as the right one, so the checks are
+// timed.
+func TestLifecyclePostponedStart(t *testing.T) {
+	var s testsuite.WorkflowTestSuite
+	env := s.NewTestWorkflowEnvironment()
+
+	rec := newRecorder()
+	rec.register(env)
+
+	entry := faa.ListEntry{
+		NotamID: "6/1234", Type: "SECURITY", Facility: "ZDV", State: "CO",
+		Description: "Folsom Field Stadium, Boulder, CO, Saturday, October 3, 2026 UTC",
+	}
+
+	tfr := loadTFR(t, "detail_6_1234_football.xml", entry)
+
+	// The postponed TFR: a FRESH copy of the fixture, so Changes() compares two
+	// different values, with start and end both moved 24 hours later.
+	const postponedBy = 24 * time.Hour
+
+	postponed := loadTFR(t, "detail_6_1234_football.xml", entry)
+	postponed.Start = tfr.Start.Add(postponedBy)
+	newEnd := tfr.End.Add(postponedBy)
+	postponed.End = &newEnd
+
+	// The premise. If the fingerprints matched, the sync guard would discard
+	// the amendment as "no change" and the test would prove nothing.
+	if postponed.Fingerprint() == tfr.Fingerprint() {
+		t.Fatal("moving the start and end must change the fingerprint")
+	}
+
+	// The clock starts five days before the ORIGINAL kickoff.
+	startClock := tfr.Start.Add(-5 * 24 * time.Hour)
+	env.SetStartTime(startClock)
+
+	// Every moment this test cares about, as an offset from startClock.
+	amendedAt := 2 * 24 * time.Hour
+	originalKickoff := tfr.Start.Sub(startClock)
+	newKickoff := postponed.Start.Sub(startClock)
+
+	// Day 2: the amendment arrives.
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(activities.SignalSync, activities.TFRSnapshot{
+			TFR:         postponed,
+			FingerPrint: postponed.Fingerprint(),
+		})
+	}, amendedAt)
+
+	// Check 1, a minute after the amendment: it has been acknowledged.
+	env.RegisterDelayedCallback(func() {
+		if got := rec.countContaining("TFR updated"); got != 1 {
+			t.Errorf("a minute after the amendment: %d UPDATED messages, want 1. "+
+				"Zero means the start-wait never read the sync", got)
+		}
+	}, amendedAt+time.Minute)
+
+	// Check 2, a minute after the ORIGINAL kickoff: NOT active. This is the
+	// assertion the test exists for.
+	env.RegisterDelayedCallback(func() {
+		if got := rec.countContaining("TFR now ACTIVE"); got != 0 {
+			t.Errorf("a minute after the ORIGINAL kickoff: ACTIVE count = %d, want 0. "+
+				"The start had been moved a day later", got)
+		}
+	}, originalKickoff+time.Minute)
+
+	// Check 3, a minute after the NEW kickoff: active, not yet ended.
+	env.RegisterDelayedCallback(func() {
+		if got := rec.countContaining("TFR now ACTIVE"); got != 1 {
+			t.Errorf("a minute after the NEW kickoff: ACTIVE count = %d, want 1", got)
+		}
+		if rec.countContaining("TFR ended") != 0 {
+			t.Error("a minute after the NEW kickoff: it is far too early for ENDED")
+		}
+	}, newKickoff+time.Minute)
+
+	env.ExecuteWorkflow(TFRLifecycleWorkflow, lifecycleInput(tfr))
+
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow returned an error: %v", err)
+	}
+
+	// Check 4: the whole story, in order.
+	want := []string{"New TFR", "TFR updated", "TFR now ACTIVE", "TFR ended"}
+
+	if rec.count() != len(want) {
+		t.Fatalf("got %d messages, want %d (%s)",
+			rec.count(), len(want), strings.Join(want, ", "))
+	}
+
+	for i, w := range want {
+		if !strings.Contains(rec.posted[i].Text, w) {
+			t.Errorf("message %d should be %q:\n%s", i+1, w, rec.posted[i].Text)
+		}
+	}
+
+	// The update names what changed.
+	if rec.countContaining("start time changed") != 1 {
+		t.Error("the update should say the start time changed")
+	}
+
+	// Every follow-up threads under the announcement.
+	for i, p := range rec.posted[1:] {
+		if p.ReplyTo != 1001 {
+			t.Errorf("follow-up %d replied to %d, want the root id 1001",
+				i+1, p.ReplyTo)
+		}
+	}
+
+	for i, p := range rec.posted {
+		t.Logf("message %d (reply_to %d):\n%s", i+1, p.ReplyTo, p.Text)
+	}
+}
+
 // --- cancellation before the start ----------------------------------------
 
 // The game is called off. The TFR drops out of the FAA list before kickoff, so
