@@ -1239,9 +1239,10 @@ func TestLifecycleContinueAsNew(t *testing.T) {
 
 	// The snapshot: run 2 must diff against 20 NM, the state it inherited.
 	if rec.countContaining("area shrank from 20 to 12 NM radius") != 1 {
-		t.Error("the third update should read 'shrank from 20 to 12'. " +
-			"'grew from 5 to 12' would mean run 2 started from the ORIGINAL " +
-			"snapshot instead of the current one")
+		t.Error("want exactly one update reading 'shrank from 20 to 12'. " +
+			"None at all means it was dropped (see the update count above). " +
+			"'grew from 5 to 12' instead would mean run 2 started from the " +
+			"ORIGINAL snapshot rather than the current one")
 	}
 
 	// Steps 1 and 2 must never run again in a continued run.
