@@ -1089,6 +1089,195 @@ func TestWaitSyncRevertedAmendment(t *testing.T) {
 
 }
 
+// --- across a run boundary -------------------------------------------------
+
+// A long-lived TFR hands over to a fresh run with ContinueAsNew, carrying its
+// story on a note. Every test before this one ran inside a single run, so none
+// of them could see what the note forgets.
+//
+// The story: announced at 5 NM, amended to 12 and then 20, hand-over, then
+// amended back to 12 and removed. Across both runs there must be exactly one
+// announcement, three updates and one cancellation, all threaded under the
+// announcement. The third update must describe 20 -> 12, which proves run 2
+// started from the CURRENT snapshot and not the original one.
+func TestLifecycleContinueAsNew(t *testing.T) {
+	// One recorder for both runs. It stands in for one Telegram channel, so
+	// message ids carry on across the boundary as they would in real life.
+	rec := newRecorder()
+
+	entry := faa.ListEntry{
+		NotamID: "6/5678", Type: "HAZARDS", Facility: "ZDV", State: "CO",
+		Description: "15NM W of Fort Collins, CO, Tuesday, September 22, 2026 UTC",
+	}
+
+	tfr := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+
+	// A FRESH copy of the fixture per amendment, as in the reverted-amendment
+	// test, so Changes() never diffs a TFR against itself.
+	withRadius := func(nm float64) *faa.TFR {
+		amended := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+		amended.Areas[0].Shapes[0].RadiusNM = nm
+		return amended
+	}
+
+	snapshotOf := func(amended *faa.TFR) activities.TFRSnapshot {
+		return activities.TFRSnapshot{
+			TFR:         amended,
+			FingerPrint: amended.Fingerprint(),
+		}
+	}
+
+	// The premise. "Shrank from 20 to 12" only proves the snapshot was
+	// carried if the ORIGINAL radius is something other than 20.
+	if r := tfr.Areas[0].Shapes[0].RadiusNM; r != 5 {
+		t.Fatalf("fixture radius is %v NM; this test assumes it starts at 5", r)
+	}
+
+	// ===== Run 1: announce, two amendments, hand over =======================
+
+	var suite1 testsuite.WorkflowTestSuite
+	env1 := suite1.NewTestWorkflowEnvironment()
+	rec.register(env1)
+
+	// Already burning when first seen, so there is no ACTIVE transition.
+	env1.SetStartTime(tfr.Start.Add(7 * 24 * time.Hour))
+
+	// Day 1: the first amendment.
+	env1.RegisterDelayedCallback(func() {
+		env1.SignalWorkflow(activities.SignalSync, snapshotOf(withRadius(12)))
+	}, 1*24*time.Hour)
+
+	// Day 2: the second amendment. 20 NM is the state run 1 hands over in.
+	env1.RegisterDelayedCallback(func() {
+		env1.SignalWorkflow(activities.SignalSync, snapshotOf(withRadius(20)))
+	}, 2*24*time.Hour)
+
+	// Day 3: the server says the history is getting long. The gate is only
+	// asked at the top of the loop, so an unchanged sync (still 20 NM) wakes
+	// wait() and lets the loop go round to ask it.
+	env1.RegisterDelayedCallback(func() {
+		env1.SetContinueAsNewSuggested(true)
+		env1.SignalWorkflow(activities.SignalSync, snapshotOf(withRadius(20)))
+	}, 3*24*time.Hour)
+
+	env1.ExecuteWorkflow(TFRLifecycleWorkflow, lifecycleInput(tfr))
+
+	// Fails the test unless run 1 handed over to the lifecycle workflow.
+	note := noteFrom(t, env1.GetWorkflowError())
+
+	// --- checkpoint: what run 1 posted, and what it wrote on the note ---------
+	//
+	// If the final assertions fail, these say which side of the boundary
+	// the problem is on.
+
+	if rec.count() != 3 {
+		t.Fatalf("run 1 posted %d messages, want 3 (announcement, 2 updates)",
+			rec.count())
+	}
+
+	if note.Continued == nil {
+		t.Fatal("the note has no Continued section, so run 2 would think it " +
+			"is a first run and announce again")
+	}
+
+	if note.Continued.Amendments != 2 {
+		t.Errorf("note carries amendments = %d, want 2",
+			note.Continued.Amendments)
+	}
+
+	if note.Continued.RootMessageID != 1001 {
+		t.Errorf("note carries root message id %d, want the announcement's 1001",
+			note.Continued.RootMessageID)
+	}
+
+	for _, key := range []string{"new", "updated:1", "updated:2"} {
+		if _, ok := note.Continued.PostedSteps[key]; !ok {
+			t.Errorf("note's postedSteps is missing %q", key)
+		}
+	}
+
+	if r := note.Snapshot.TFR.Areas[0].Shapes[0].RadiusNM; r != 20 {
+		t.Errorf("note carries a %v NM snapshot, want the current 20 NM", r)
+	}
+
+	// ===== Run 2: start from the note, one more amendment, removal ==========
+
+	var suite2 testsuite.WorkflowTestSuite
+	env2 := suite2.NewTestWorkflowEnvironment()
+	rec.register(env2)
+
+	// Run 2 begins where run 1 left off in time: 7 days, plus 3 days of run 1.
+	env2.SetStartTime(tfr.Start.Add(10 * 24 * time.Hour))
+
+	// Day 1 of run 2: the third amendment, back down to 12 NM.
+	env2.RegisterDelayedCallback(func() {
+		env2.SignalWorkflow(activities.SignalSync, snapshotOf(withRadius(12)))
+	}, 1*24*time.Hour)
+
+	// Day 2 of run 2: no end time on this fixture, so a removal is the way out.
+	env2.RegisterDelayedCallback(func() {
+		env2.SignalWorkflow(activities.SignalRemoved,
+			activities.RemovalInfo{Reason: "fire contained"})
+	}, 2*24*time.Hour)
+
+	// The note IS the input. This is the step Temporal performs for real.
+	env2.ExecuteWorkflow(TFRLifecycleWorkflow, note)
+
+	if err := env2.GetWorkflowError(); err != nil {
+		t.Fatalf("run 2 returned an error: %v", err)
+	}
+
+	// --- the assertions this test exists for --------------------------------
+
+	// The camera bug: reset amendments, and the third update reuses
+	// "updated:1", finds it already posted, and is silently dropped.
+	if got := rec.countContaining("TFR updated"); got != 3 {
+		t.Errorf("got %d update messages across both runs, want 3. A missing "+
+			"third means run 2 reused an old post key: amendments was not "+
+			"carried alongside postedSteps", got)
+	}
+
+	// The snapshot: run 2 must diff against 20 NM, the state it inherited.
+	if rec.countContaining("area shrank from 20 to 12 NM radius") != 1 {
+		t.Error("the third update should read 'shrank from 20 to 12'. " +
+			"'grew from 5 to 12' would mean run 2 started from the ORIGINAL " +
+			"snapshot instead of the current one")
+	}
+
+	// Steps 1 and 2 must never run again in a continued run.
+	if got := rec.countContaining("New TFR"); got != 1 {
+		t.Errorf("got %d announcements, want 1: a continued run must not "+
+			"announce again", got)
+	}
+
+	if rec.count() != 5 {
+		t.Fatalf("got %d messages across both runs, want 5 "+
+			"(announcement, 3 updates, cancelled)", rec.count())
+	}
+
+	// Every follow-up, in both runs, threads under the one announcement.
+	for i, p := range rec.posted[1:] {
+		if p.ReplyTo != 1001 {
+			t.Errorf("follow-up %d replied to %d, want the root id 1001",
+				i+1, p.ReplyTo)
+		}
+	}
+
+	// The post keys, in order. Same workflow id across both runs, so the
+	// prefix is the same; only the step part matters here.
+	wantKeys := []string{":new", ":updated:1", ":updated:2", ":updated:3", ":cancelled"}
+	for i, want := range wantKeys {
+		if got := rec.posted[i].IdempotencyKey; !strings.HasSuffix(got, want) {
+			t.Errorf("message %d has key %q, want one ending %q", i+1, got, want)
+		}
+	}
+
+	for i, p := range rec.posted {
+		t.Logf("message %d (reply_to %d, key %q):\n%s",
+			i+1, p.ReplyTo, p.IdempotencyKey, p.Text)
+	}
+}
+
 // --- helpers -------------------------------------------------------------
 
 // lifecycleInput builds the workflow input for a parsed fixture.
