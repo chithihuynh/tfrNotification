@@ -7,13 +7,14 @@
 # Note the precedence, because it is the opposite of what you would guess. An
 # `include`d file is a set of MAKEFILE assignments, and those beat the
 # environment. So `POLL_INTERVAL=10m make schedule` is silently ignored for any
-# variable .env also sets; `FILTER_MODE=state make dry-run` works only because
-# .env happens not to set FILTER_MODE.
+# variable .env also sets, and so is `FILTER_MODE=state make dry-run` whenever
+# .env sets FILTER_MODE (env.example does).
 #
 # To override something .env defines, pass it as a make command-line variable,
 # which is higher precedence than both:
 #
 #	make schedule POLL_INTERVAL=10m
+#	make dry-run FILTER_MODE=state
 ifneq (,$(wildcard .env))
 include .env
 export

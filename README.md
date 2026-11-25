@@ -87,9 +87,10 @@ make run-worker
 ```
 
 The Makefile loads `.env` itself. `go run` does not read `.env` on its own, and
-docker-compose's `env_file` only applies inside the container. Variables already
-set in your shell take precedence, so `FILTER_MODE=state make dry-run` still
-overrides the file.
+docker-compose's `env_file` only applies inside the container. Note that values
+in `.env` beat variables set in your shell, so `FILTER_MODE=state make dry-run`
+is silently ignored if `.env` sets `FILTER_MODE`. To override, put the variable
+after the target, which beats both: `make dry-run FILTER_MODE=state`.
 
 ---
 
