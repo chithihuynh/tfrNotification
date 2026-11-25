@@ -49,6 +49,11 @@ type recorder struct {
 	// test assert the check happened at all, and that it was asked about the
 	// AMENDED shapes rather than the original ones.
 	regionCalls []*faa.TFR
+
+	// onRegionCheck, when set, runs inside the stubbed CheckRegion before it
+	// answers. It lets a test make something happen WHILE the workflow is busy
+	// handling an amendment, such as a signal arriving part-way through.
+	onRegionCheck func()
 }
 
 func newRecorder() *recorder {
@@ -80,6 +85,11 @@ func (r *recorder) register(env *testsuite.TestWorkflowEnvironment) {
 			// Recorded BEFORE the error check, so a failing check still counts
 			// as "the workflow did ask".
 			r.regionCalls = append(r.regionCalls, in.TFR)
+
+			// Anything the test wants to happen mid-amendment.
+			if r.onRegionCheck != nil {
+				r.onRegionCheck()
+			}
 
 			if r.regionErr != nil {
 				return nil, r.regionErr
@@ -1400,6 +1410,277 @@ func TestLifecycleContinueAsNew(t *testing.T) {
 	for i, p := range rec.posted {
 		t.Logf("message %d (reply_to %d, key %q):\n%s",
 			i+1, p.ReplyTo, p.IdempotencyKey, p.Text)
+	}
+}
+
+// --- the doormat: no hand-over while a signal is waiting -------------------
+
+// readyToContinue asks two questions. TestLifecycleContinueAsNew only ever
+// reaches it with an empty mailbox, so the second one, "is anything still
+// waiting?", has never been tested.
+//
+// Here two syncs arrive together: an unchanged one, then a real amendment. The
+// workflow reads the first, and the server is suggesting a hand-over, but the
+// amendment is still in the mailbox. The run must handle it BEFORE handing
+// over. Handing over first would leave the amendment behind in the old run's
+// history, never posted.
+func TestLifecycleContinueAsNewHandlesWaitingSignalsFirst(t *testing.T) {
+	rec := newRecorder()
+
+	entry := faa.ListEntry{
+		NotamID: "6/5678", Type: "HAZARDS", Facility: "ZDV", State: "CO",
+		Description: "15NM W of Fort Collins, CO, Tuesday, September 22, 2026 UTC",
+	}
+
+	tfr := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+
+	// The sync the poller sends when nothing has changed.
+	unchanged := activities.TFRSnapshot{
+		TFR:         tfr,
+		FingerPrint: tfr.Fingerprint(),
+	}
+
+	// A real amendment: a FRESH copy of the fixture, grown from 5 to 12 NM.
+	grown := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+	grown.Areas[0].Shapes[0].RadiusNM = 12
+
+	amended := activities.TFRSnapshot{
+		TFR:         grown,
+		FingerPrint: grown.Fingerprint(),
+	}
+
+	var s testsuite.WorkflowTestSuite
+	env := s.NewTestWorkflowEnvironment()
+	rec.register(env)
+
+	// Already burning when first seen, so there is no ACTIVE transition.
+	env.SetStartTime(tfr.Start.Add(7 * 24 * time.Hour))
+
+	// Day 1: the server suggests a hand-over, and two syncs arrive together.
+	env.RegisterDelayedCallback(func() {
+		env.SetContinueAsNewSuggested(true)
+
+		// Step 1: the unchanged sync goes into the mailbox WITHOUT waking
+		// the workflow...
+		env.SignalWorkflowSkippingWorkflowTask(activities.SignalSync, unchanged)
+
+		// Step 2: ...and the amendment goes in behind it, and wakes it. Both
+		// are now waiting, in this order.
+		env.SignalWorkflow(activities.SignalSync, amended)
+	}, 24*time.Hour)
+
+	env.ExecuteWorkflow(TFRLifecycleWorkflow, lifecycleInput(tfr))
+
+	// The run must still hand over, just not until the mailbox is empty.
+	note := noteFrom(t, env.GetWorkflowError())
+
+	if note.Continued == nil {
+		t.Fatal("the note has no Continued section")
+	}
+
+	// --- the assertions this test exists for --------------------------------
+
+	// The amendment was handled in THIS run, before the hand-over.
+	if got := rec.countContaining("TFR updated"); got != 1 {
+		t.Errorf("got %d updates before the hand-over, want 1. Zero means the "+
+			"run handed over with the amendment still in its mailbox, and lost it",
+			got)
+	}
+
+	// ...and it reached the note.
+	if note.Continued.Amendments != 1 {
+		t.Errorf("note carries amendments = %d, want 1", note.Continued.Amendments)
+	}
+
+	if _, ok := note.Continued.PostedSteps["updated:1"]; !ok {
+		t.Error("note's postedSteps is missing \"updated:1\"")
+	}
+
+	if r := note.Snapshot.TFR.Areas[0].Shapes[0].RadiusNM; r != 12 {
+		t.Errorf("note carries a %v NM snapshot, want 12. 5 means the amendment "+
+			"never reached the snapshot before the hand-over", r)
+	}
+
+	for i, p := range rec.posted {
+		t.Logf("message %d (reply_to %d, key %q):\n%s",
+			i+1, p.ReplyTo, p.IdempotencyKey, p.Text)
+	}
+}
+
+// --- the doormat: a removal that arrives mid-amendment ---------------------
+
+// The other half of the doormat check. A removal waiting at the gate must end
+// the workflow with CANCELLED, not be left behind by a hand-over.
+//
+// Setting this up needs care. If a sync and a removal are both waiting when
+// wait() looks, the selector takes the removal first (it checks its branches
+// in the order they were added, and removedCh comes before syncCh), so the
+// workflow ends without ever reaching the gate. The removal has to arrive
+// AFTER wait() has picked up the sync: here, while the region check for an
+// amendment is running.
+func TestLifecycleContinueAsNewEndsOnWaitingRemoval(t *testing.T) {
+	rec := newRecorder()
+
+	entry := faa.ListEntry{
+		NotamID: "6/5678", Type: "HAZARDS", Facility: "ZDV", State: "CO",
+		Description: "15NM W of Fort Collins, CO, Tuesday, September 22, 2026 UTC",
+	}
+
+	tfr := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+
+	// A real amendment: a FRESH copy of the fixture, grown from 5 to 12 NM.
+	grown := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+	grown.Areas[0].Shapes[0].RadiusNM = 12
+
+	amended := activities.TFRSnapshot{
+		TFR:         grown,
+		FingerPrint: grown.Fingerprint(),
+	}
+
+	var s testsuite.WorkflowTestSuite
+	env := s.NewTestWorkflowEnvironment()
+	rec.register(env)
+
+	// Already burning when first seen, so there is no ACTIVE transition.
+	env.SetStartTime(tfr.Start.Add(7 * 24 * time.Hour))
+
+	// The removal arrives while the amendment's region check is running. It
+	// goes into the mailbox without waking the workflow, which is busy anyway.
+	rec.onRegionCheck = func() {
+		env.SignalWorkflowSkippingWorkflowTask(activities.SignalRemoved,
+			activities.RemovalInfo{Reason: "fire contained"})
+	}
+
+	// Day 1: the server suggests a hand-over, and the amendment arrives.
+	env.RegisterDelayedCallback(func() {
+		env.SetContinueAsNewSuggested(true)
+		env.SignalWorkflow(activities.SignalSync, amended)
+	}, 24*time.Hour)
+
+	env.ExecuteWorkflow(TFRLifecycleWorkflow, lifecycleInput(tfr))
+
+	// The premise: the removal really did arrive mid-amendment.
+	if len(rec.regionCalls) != 1 {
+		t.Fatalf("the region check ran %d times, want 1; the removal may never "+
+			"have been sent", len(rec.regionCalls))
+	}
+
+	// --- the assertion this test exists for --------------------------------
+
+	// The workflow must have FINISHED, not handed over.
+	err := env.GetWorkflowError()
+
+	var canErr *workflow.ContinueAsNewError
+	if errors.As(err, &canErr) {
+		t.Fatal("the run handed over with a removal still in its mailbox. The " +
+			"removal stays behind in the old run's history, and the new run " +
+			"goes on tracking a TFR that is gone")
+	}
+	if err != nil {
+		t.Fatalf("workflow returned an error: %v", err)
+	}
+
+	// The whole story: announced, amended, cancelled.
+	want := []string{"New TFR", "TFR updated", "TFR cancelled"}
+
+	if rec.count() != len(want) {
+		t.Fatalf("got %d messages, want %d (%s)",
+			rec.count(), len(want), strings.Join(want, ", "))
+	}
+
+	for i, w := range want {
+		if !strings.Contains(rec.posted[i].Text, w) {
+			t.Errorf("message %d should be %q:\n%s", i+1, w, rec.posted[i].Text)
+		}
+	}
+
+	for i, p := range rec.posted {
+		t.Logf("message %d (reply_to %d, key %q):\n%s",
+			i+1, p.ReplyTo, p.IdempotencyKey, p.Text)
+	}
+}
+
+// --- the count: a hand-over after exactly continueAsNewAfterSyncs syncs ----
+
+// The other trigger. Every other ContinueAsNew test opens the gate with the
+// server's hint, so the count has never been what opened it.
+//
+// A wildfire that never changes, synced every five minutes the way the poller
+// does, must hand over on exactly the continueAsNewAfterSyncs-th sync: not one
+// before, and without the server saying anything.
+func TestLifecycleContinueAsNewAfterSyncLimit(t *testing.T) {
+	rec := newRecorder()
+
+	entry := faa.ListEntry{
+		NotamID: "6/5678", Type: "HAZARDS", Facility: "ZDV", State: "CO",
+		Description: "15NM W of Fort Collins, CO, Tuesday, September 22, 2026 UTC",
+	}
+
+	tfr := loadTFR(t, "detail_6_5678_wildfire.xml", entry)
+
+	// The sync the poller sends when nothing has changed.
+	unchanged := activities.TFRSnapshot{
+		TFR:         tfr,
+		FingerPrint: tfr.Fingerprint(),
+	}
+
+	var s testsuite.WorkflowTestSuite
+	env := s.NewTestWorkflowEnvironment()
+	rec.register(env)
+
+	// Already burning when first seen, so there is no ACTIVE transition.
+	env.SetStartTime(tfr.Start.Add(7 * 24 * time.Hour))
+
+	const pollEvery = 5 * time.Minute
+
+	// Step 1: one unchanged sync per poll, continueAsNewAfterSyncs of them,
+	// counted as each one is sent. Nothing here calls
+	// SetContinueAsNewSuggested: the count alone must open the gate.
+	//
+	// The test environment stops firing callbacks the moment the workflow
+	// ends, so `delivered` finishes as exactly the number of syncs it took to
+	// hand over. A check scheduled for a moment AFTER an early hand-over would
+	// simply never run.
+	delivered := 0
+
+	for i := 1; i <= continueAsNewAfterSyncs; i++ {
+		env.RegisterDelayedCallback(func() {
+			delivered++
+			env.SignalWorkflow(activities.SignalSync, unchanged)
+		}, time.Duration(i)*pollEvery)
+	}
+
+	env.ExecuteWorkflow(TFRLifecycleWorkflow, lifecycleInput(tfr))
+
+	// --- the assertions this test exists for --------------------------------
+
+	// Fails the test unless the run handed over.
+	note := noteFrom(t, env.GetWorkflowError())
+
+	if note.Continued == nil {
+		t.Fatal("the note has no Continued section")
+	}
+
+	// Exactly the limit: not one early, and not one late (a late hand-over
+	// never happens at all; the test environment times out instead).
+	if delivered != continueAsNewAfterSyncs {
+		t.Errorf("handed over after %d syncs, want exactly %d",
+			delivered, continueAsNewAfterSyncs)
+	}
+
+	// Nothing changed, so nothing but the announcement was ever posted...
+	if rec.count() != 1 {
+		t.Errorf("got %d messages, want 1 (the announcement). %d unchanged "+
+			"syncs must post nothing", rec.count(), continueAsNewAfterSyncs)
+	}
+
+	// ...and the note says so.
+	if note.Continued.Amendments != 0 {
+		t.Errorf("note carries amendments = %d, want 0", note.Continued.Amendments)
+	}
+
+	if _, ok := note.Continued.PostedSteps["new"]; !ok {
+		t.Error("note's postedSteps is missing \"new\"")
 	}
 }
 
