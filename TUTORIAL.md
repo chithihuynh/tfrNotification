@@ -127,9 +127,14 @@ to know where you are.
   - [Testing across a run boundary](#testing-across-a-run-boundary)
   - [Run it for real](#run-it-for-real-2)
   - [Check your work](#check-your-work-6)
-- [ ] [Part 12 — Testing, and time travel](#part-12--testing-and-time-travel)
-  - [Testing "it stays open forever"](#testing-it-stays-open-forever)
-  - [Tests worth writing](#tests-worth-writing)
+- [x] [Part 12 — Testing, and time travel](#part-12--testing-and-time-travel)
+  - [What you already have](#what-you-already-have)
+  - [Test first: a postponed start](#test-first-a-postponed-start)
+  - [Fixing the start-wait](#fixing-the-start-wait)
+  - [The doormat](#the-doormat)
+  - [The count](#the-count)
+  - [Time travel: the replayer](#time-travel-the-replayer)
+  - [Check your work](#check-your-work-7)
 
 **Reference**
 
@@ -4426,8 +4431,10 @@ So the test is not "can this value change?" but:
 
 > **Could a change to this value change the shape of the command sequence?**
 
-Cosmetic values pass. Anything feeding an `if`, a loop bound, or a timer
-duration fails.
+Cosmetic values pass. Anything feeding an `if` or a loop bound fails, because it
+changes *which* commands happen. (A timer's duration on its own does not: replay
+matches timers by position, not duration — see Part 12's
+[What replay compares](#what-replay-compares).)
 
 The exception is narrow and one line of code away from breaking, which is why
 the doc comment on `RegionLabel` reads as a warning rather than a description.
@@ -4996,11 +5003,10 @@ is its own short execution that completes and is eventually cleaned up.
 
 **2. The cadence is baked into a deploy.** `5*time.Minute` is compiled into the
 worker binary. Changing it means edit, build, deploy, restart — for something
-that is not really code at all, but an operational knob like a log level. Worse,
-by Part 9's rule it is a *dangerous* change: a timer duration is part of the
-command, not an attribute of it, so a running poller with `TimerStarted (300s)`
-in its history replaying against code that wants 600s fails with a
-non-determinism error.
+that is not really code at all, but an operational knob like a log level. (It is
+not a *replay* hazard: replay matches timers by position, not duration — see
+Part 12's [What replay compares](#what-replay-compares). The cost is the deploy
+itself.)
 
 **3. One bad poll poisons the run.** In a loop, a hard failure — the FAA
 returning 503 past its retry budget — fails the whole workflow and everything
@@ -6819,96 +6825,740 @@ the schedule with it.
 
 ## Part 12 — Testing, and time travel
 
-The best part. `testsuite` runs workflows with a **simulated clock**, so a
-five-day wait takes microseconds.
+`testsuite` runs workflows with a **simulated clock**: a five-day wait takes
+microseconds. You have used it since Part 2, so this part is not an
+introduction. It is the last pass over the tests: find what they still miss, use
+a test to fix a real bug, close the gaps Part 11 left, and meet the other kind of
+time travel — replaying yesterday's histories against today's code.
+
+### What you already have
+
+The original sketch of this part ended with a list of tests worth writing. All
+but one already exist:
+
+| Worth writing | Your test |
+|---|---|
+| new → active → ended, order **and** simulated times | `TestLifecycleFullHappyPath` — checks a minute either side of kickoff |
+| already-active TFR: no separate ACTIVE | asserted (`"TFR now ACTIVE"` count 0) in three wildfire tests |
+| removal before the start: cancelled, never active | `TestLifecycleRemovedBeforeStart` |
+| "it stays open forever" | `TestLifecyclePermanentTFRWaitsForRemoval` |
+| a modification, threaded under the root | `TestWaitSyncChangedFingerprint`, `TestWaitSyncRevertedAmendment` |
+| a resumed workflow with `postedSteps` already filled in | `TestLifecycleContinueAsNew` (Part 11) |
+| three identical polls: no updates | `TestWaitSyncIdenticalFingerprint` — one sync, which already proves the guard |
+| removal after the end: ended, not cancelled | not a real case. Once ENDED is posted the workflow has finished, so a later removal has nothing to reach — and `ReconcileRemovals` only lists running workflows |
+| **a postponed start: not active at the original time** | **missing — and it fails today** |
+
+Two habits the existing tests already follow are worth naming, because they are
+why the list was easy to fill:
+
+- **Stub activities as real functions, not mocks.** The `recorder` registers
+  ordinary Go functions under the activity names. The compiler checks their
+  signatures, and every call goes through the same serialisation as production.
+  A mock-by-name defers both to runtime.
+- **Prove liveness instead of asserting a negative.** "It never completes on its
+  own" is not something a test can wait for. `TestLifecyclePermanentTFRWaitsForRemoval`
+  checks on day 14 that nothing has been posted, then sends a removal on day 21
+  — and the workflow answers it. If it answers, it was alive.
+
+### Test first: a postponed start
+
+**The story.** The game is postponed a day. Two days after the announcement the
+FAA amends the TFR: start and end both move 24 hours later.
+
+```
+day 0     announced                     (the start is 5 days away)
+day 2     the amendment: start and end both 24 hours later
+day 5     the ORIGINAL kickoff
+day 6     the NEW kickoff
+```
+
+It should go NEW, UPDATED on day 2, ACTIVE on day 6, ENDED. Until this part, the
+code did something else:
+
+| When | Before the fix | Should be |
+|---|---|---|
+| day 2 | nothing — the letter sits on the doormat | **UPDATED** |
+| day 5, the original kickoff | **ACTIVE**, a day early | nothing |
+| day 5, a moment later | UPDATED, three days late | — |
+| day 6, the new kickoff | nothing | **ACTIVE** |
+
+The start-wait listened for its timer and for a removal, but never `syncCh`. The
+letter saying "kickoff moved to Sunday" arrives on Thursday, and nobody at the
+stadium opens the post until the game has started.
+
+**Counting messages cannot catch this.** Both columns post four messages. What
+is wrong is the order and the timing, so the test checks at chosen moments, with
+`RegisterDelayedCallback`:
 
 ```go
-type LifecycleSuite struct {
-    suite.Suite
-    testsuite.WorkflowTestSuite
-    env *testsuite.TestWorkflowEnvironment
-}
+// --- a postponed start ------------------------------------------------------
 
-func (s *LifecycleSuite) SetupTest() {
-    s.env = s.NewTestWorkflowEnvironment()
-    s.env.RegisterWorkflowWithOptions(TFRLifecycleWorkflow,
-        workflow.RegisterOptions{Name: activities.LifecycleWorkflowType})
+// The game is postponed a day. Two days after the announcement the FAA amends
+// the TFR: start and end both move 24 hours later. The workflow must say so
+// when the amendment arrives, and must NOT announce the TFR as active at the
+// original kickoff, only at the new one.
+//
+// Counting messages cannot catch this. The broken order (ACTIVE early, then a
+// late UPDATED) has the same four messages as the right one, so the checks are
+// timed.
+func TestLifecyclePostponedStart(t *testing.T) {
+	var s testsuite.WorkflowTestSuite
+	env := s.NewTestWorkflowEnvironment()
 
-    s.env.RegisterActivityWithOptions(
-        func(_ context.Context, in activities.PostMessageInput) (*activities.PostMessageOutput, error) {
-            return s.rec.record(in), nil
-        },
-        activity.RegisterOptions{Name: activities.PostMessageName})
+	rec := newRecorder()
+	rec.register(env)
+
+	entry := faa.ListEntry{
+		NotamID: "6/1234", Type: "SECURITY", Facility: "ZDV", State: "CO",
+		Description: "Folsom Field Stadium, Boulder, CO, Saturday, October 3, 2026 UTC",
+	}
+
+	tfr := loadTFR(t, "detail_6_1234_football.xml", entry)
+
+	// The postponed TFR: a FRESH copy of the fixture, so Changes() compares two
+	// different values, with start and end both moved 24 hours later.
+	const postponedBy = 24 * time.Hour
+
+	postponed := loadTFR(t, "detail_6_1234_football.xml", entry)
+	postponed.Start = tfr.Start.Add(postponedBy)
+	newEnd := tfr.End.Add(postponedBy)
+	postponed.End = &newEnd
+
+	// The premise. If the fingerprints matched, the sync guard would discard
+	// the amendment as "no change" and the test would prove nothing.
+	if postponed.Fingerprint() == tfr.Fingerprint() {
+		t.Fatal("moving the start and end must change the fingerprint")
+	}
+
+	// The clock starts five days before the ORIGINAL kickoff.
+	startClock := tfr.Start.Add(-5 * 24 * time.Hour)
+	env.SetStartTime(startClock)
+
+	// Every moment this test cares about, as an offset from startClock.
+	amendedAt := 2 * 24 * time.Hour
+	originalKickoff := tfr.Start.Sub(startClock)
+	newKickoff := postponed.Start.Sub(startClock)
+
+	// Day 2: the amendment arrives.
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(activities.SignalSync, activities.TFRSnapshot{
+			TFR:         postponed,
+			FingerPrint: postponed.Fingerprint(),
+		})
+	}, amendedAt)
+
+	// Check 1, a minute after the amendment: it has been acknowledged.
+	env.RegisterDelayedCallback(func() {
+		if got := rec.countContaining("TFR updated"); got != 1 {
+			t.Errorf("a minute after the amendment: %d UPDATED messages, want 1. "+
+				"Zero means the start-wait never read the sync", got)
+		}
+	}, amendedAt+time.Minute)
+
+	// Check 2, a minute after the ORIGINAL kickoff: NOT active. This is the
+	// assertion the test exists for.
+	env.RegisterDelayedCallback(func() {
+		if got := rec.countContaining("TFR now ACTIVE"); got != 0 {
+			t.Errorf("a minute after the ORIGINAL kickoff: ACTIVE count = %d, want 0. "+
+				"The start had been moved a day later", got)
+		}
+	}, originalKickoff+time.Minute)
+
+	// Check 3, a minute after the NEW kickoff: active, not yet ended.
+	env.RegisterDelayedCallback(func() {
+		if got := rec.countContaining("TFR now ACTIVE"); got != 1 {
+			t.Errorf("a minute after the NEW kickoff: ACTIVE count = %d, want 1", got)
+		}
+		if rec.countContaining("TFR ended") != 0 {
+			t.Error("a minute after the NEW kickoff: it is far too early for ENDED")
+		}
+	}, newKickoff+time.Minute)
+
+	env.ExecuteWorkflow(TFRLifecycleWorkflow, lifecycleInput(tfr))
+
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow returned an error: %v", err)
+	}
+
+	// Check 4: the whole story, in order.
+	want := []string{"New TFR", "TFR updated", "TFR now ACTIVE", "TFR ended"}
+
+	if rec.count() != len(want) {
+		t.Fatalf("got %d messages, want %d (%s)",
+			rec.count(), len(want), strings.Join(want, ", "))
+	}
+
+	for i, w := range want {
+		if !strings.Contains(rec.posted[i].Text, w) {
+			t.Errorf("message %d should be %q:\n%s", i+1, w, rec.posted[i].Text)
+		}
+	}
+
+	// The update names what changed.
+	if rec.countContaining("start time changed") != 1 {
+		t.Error("the update should say the start time changed")
+	}
+
+	// Every follow-up threads under the announcement.
+	for i, p := range rec.posted[1:] {
+		if p.ReplyTo != 1001 {
+			t.Errorf("follow-up %d replied to %d, want the root id 1001",
+				i+1, p.ReplyTo)
+		}
+	}
+
+	for i, p := range rec.posted {
+		t.Logf("message %d (reply_to %d):\n%s", i+1, p.ReplyTo, p.Text)
+	}
 }
 ```
 
-**Register stub activities as real functions rather than using testify mocks.**
-The compiler then checks your signatures, and the workflow exercises the same
-serialisation path it would in production. Mock-by-name defers both to runtime.
+- **The three moments are computed from the fixture**, not typed in, so the
+  test survives a change to the fixture.
+- **The premise check matters.** If moving the times did not change the
+  fingerprint, the amendment would be discarded as "no change", and check 1
+  would fail for a reason that has nothing to do with the start-wait.
 
-`SetStartTime` controls where the simulated clock begins, and
-`RegisterDelayedCallback` runs an assertion or fires a signal at a chosen offset:
+On the old code it failed in exactly the four predicted places: no UPDATED on
+day 2, an ACTIVE a minute after the original kickoff, and messages 2 and 3
+swapped. The count of four passed. So did check 3 — for the wrong reason: there
+was one ACTIVE a minute after the new kickoff, posted the day before. Check 2 is
+the one that tells the two cases apart.
+
+The log showed the letter finally being opened, on day 5:
+
+```
+TFR became active ... message_id 1002
+waiting for the TFR to end ... duration 6h30m0s           ← armed for the OLD end
+RequestCancelTimer TimerID 8                               ← and dropped at once
+TFR amended ... changes [start time changed end time changed]
+waiting for the TFR to end ... duration 30h30m0s          ← re-armed for the NEW end
+```
+
+Leaving the start-wait for `track()` builds a selector that *does* listen to
+`syncCh`, so the letter waiting since day 2 is read at once. Meanwhile a
+subscriber has read *"🟢 TFR now ACTIVE … Expected to end: Sat Oct 3, 5:30 PM"*
+— active, with an end time that is no longer true, on a day the game is not
+being played.
+
+**Commit the failing test on its own, then the fix.** `git log` then shows the
+bug and its cure as two steps, and anyone can check out the first one and watch
+it fail.
+
+### Fixing the start-wait
+
+The fix replaces the start-wait's own two-branch selector with the same `wait()`
+loop phase 3 uses — the fix `TODO.md` had written out since Part 6:
 
 ```go
-func (s *LifecycleSuite) TestFootballTimingAndOrder() {
-    tfr := s.football()
-    startClock := tfr.Start.Add(-5 * 24 * time.Hour)
-    s.env.SetStartTime(startClock)
+	// --- 2. Wait for the start time, then say it is active -----------------
 
-    // A minute before kickoff: only the announcement exists.
-    s.env.RegisterDelayedCallback(func() {
-        s.Equal(1, len(s.rec.all()))
-    }, tfr.Start.Sub(startClock)-time.Minute)
+	if announcedBeforeStart {
+		// Go round until the start time arrives. The condition is re-read on
+		// every pass from the CURRENT snapshot: an amendment may have moved the
+		// start later, earlier, or into the past, and this handles all three
+		// without a special case.
+		for s.snapshot.TFR.Start.After(workflow.Now(ctx)) {
+			// Step 1: wait for the start, a removal, or a sync. The same wait()
+			// step 3 uses, so the start-wait now hears amendments too.
+			result, err := s.wait(s.snapshot.TFR.Start, "start")
+			if err != nil {
+				return err
+			}
 
-    // A minute after: ACTIVE has been posted, ENDED has not.
-    s.env.RegisterDelayedCallback(func() {
-        s.Equal(1, s.rec.countContaining("TFR now ACTIVE"))
-        s.Zero(s.rec.countContaining("TFR ended"))
-    }, tfr.Start.Sub(startClock)+time.Minute)
+			// Step 2: what the wait's outcome means here.
+			if result == waitDone {
+				// Removed (CANCELLED) or amended out of the region (OUT OF
+				// AREA). wait() has already posted the last word.
+				// Ex: Football game cancelled
+				return nil
+			}
+			if result == waitTimer {
+				// The start time arrived.
+				break
+			}
 
-    s.env.ExecuteWorkflow(...)
+			// waitContinue: a sync was handled. If it moved the start, the
+			// loop condition re-reads the new one.
+		}
 
-    texts := s.rec.texts()
-    s.Contains(texts[0], "New TFR")
-    s.Contains(texts[1], "TFR now ACTIVE")
-    s.Contains(texts[2], "TFR ended")
+		// Step 3: the TFR has started.
+		// Ex: Football game TFR announced 2 days before. Now it is active.
+		activeID, err := s.post(telegram.StepActive,
+			telegram.FormatActive(s.snapshot.TFR))
+		if err != nil {
+			return err
+		}
+
+		s.log.Info("TFR became active",
+			"notam_id", s.notamID,
+			"message_id", activeID,
+			"reply_to", s.rootMessageID)
+	}
+```
+
+- **The condition is re-read on every pass.** After an amendment the start may
+  have moved later, earlier, or into the past. Re-testing "is the start still in
+  the future?" handles all three; if it moved into the past, the loop simply
+  ends and ACTIVE goes out at once.
+- **`if`, not `switch`, around the `break`.** `track()` handles the same
+  `waitResult`s with a `switch`, so it is tempting to copy it. But `break` inside
+  a `switch` leaves the switch, not the loop. Here it would still work by
+  accident — once the start has passed, the loop condition is false — and code
+  should not depend on an accident.
+- **`wait()` brings everything the old block did, plus the branch it lacked:**
+  removal → CANCELLED, amendment → region check → UPDATED or OUT OF AREA, every
+  sync counted.
+- **`var removed activities.RemovalInfo`**, near the top of the function, existed
+  only for the old block and goes with it. Left behind, Go refuses to compile an
+  unused local.
+
+`wait()` gains one parameter, so its log line can say what it is waiting for:
+
+```go
+func (s *lifecycleState) wait(deadline time.Time, waitingFor string) (waitResult, error) {
+```
+
+```go
+		s.log.Info("waiting for the TFR to "+waitingFor,
+			"notam_id", s.notamID,
+			"duration", untilDeadline)
+```
+
+The start-wait passes `"start"`, `track()` passes `"end"`. A parameter, rather
+than a neutral message, keeps both lines reading exactly as before —
+`waiting for the TFR to start`, `waiting for the TFR to end` — so the logs quoted
+in earlier parts stay true.
+
+**One existing test starts meaning something.** `TestWaitSyncIdenticalFingerprint`
+sends an unchanged sync on day 2, before kickoff. Before the fix it sat unread
+until day 5, so its "no update" check passed without testing anything. Now it is
+read on day 2, and the fingerprint guard genuinely discards it.
+
+**Two things this fix does not settle.**
+
+- **Runs already in flight.** Any TFR still waiting to start at deploy time has
+  syncs in its history that the old code ignored and the new code acts on — the
+  same trap as Part 11's [Runs already in flight](#runs-already-in-flight). On the
+  in-memory dev server, restart it. In production, that is versioning, in
+  `TODO.md`.
+- **The start-wait has no hand-over.** Part 11's gate lives only in `track()`.
+  Every pre-start sync now costs about 6 events — the start timer is cancelled and
+  re-armed — so a TFR announced about 30 days ahead would reach the 51,200-event
+  cap before it started. (About 44 days before the fix: the signals were always
+  written to history, just never read.) It is left deliberately. Giving the
+  start-wait its own gate means the continued-run branch would have to go back
+  into the start-wait instead of straight to `track()`, reopening Part 11's resume
+  logic. It is in `TODO.md`, with the test to write first.
+
+### The doormat
+
+Part 11's gate asks two questions — *is the notebook thick enough?* and *is the
+doormat empty?* — but no test had ever reached it with anything on the mat. Two
+tests close that.
+
+**Signals that pile up.** Normally `env.SignalWorkflow` wakes the workflow at
+once, so two signals never queue. The test environment has a method for exactly
+this, documented in the SDK as:
+
+> `SignalWorkflowSkippingWorkflowTask` sends signal to the currently running
+> test workflow without invoking workflow code. Used to test processing of
+> multiple buffered signals before completing workflow.
+
+One letter through the door quietly, then ring the bell with the second. From
+`TestLifecycleContinueAsNewHandlesWaitingSignalsFirst`:
+
+```go
+	// Day 1: the server suggests a hand-over, and two syncs arrive together.
+	env.RegisterDelayedCallback(func() {
+		env.SetContinueAsNewSuggested(true)
+
+		// Step 1: the unchanged sync goes into the mailbox WITHOUT waking
+		// the workflow...
+		env.SignalWorkflowSkippingWorkflowTask(activities.SignalSync, unchanged)
+
+		// Step 2: ...and the amendment goes in behind it, and wakes it. Both
+		// are now waiting, in this order.
+		env.SignalWorkflow(activities.SignalSync, amended)
+	}, 24*time.Hour)
+```
+
+```
+mailbox:  [unchanged sync] [amendment to 12 NM]
+1. wait() reads the unchanged sync          → no change, go round
+2. gate: thick enough? yes (server suggests) → doormat empty? NO, 1 waiting → not yet
+3. wait() reads the amendment               → UPDATED posted, snapshot now 12 NM
+4. gate: thick enough? yes                  → doormat empty? yes → hand over
+```
+
+The test checks that the amendment was posted *before* the hand-over and
+reached the note: one UPDATED, `amendments` 1, `updated:1` in `postedSteps`, a
+12 NM snapshot. Its log carries a line no earlier test had produced:
+
+```
+ready to continue, but signals are waiting; handling them first ... waiting_syncs 1 waiting_removals 0
+```
+
+**Two signals are enough.** `wait()` takes exactly one signal per call, and the
+gate is asked on every pass, so twenty waiting signals are twenty passes through
+the same code. The test needs one read and one still waiting — and it puts the
+amendment last, which is the one that would be stranded.
+
+**A waiting removal needs a different setup.** The SDK's selector checks its
+branches in the order they were added and takes the first one ready
+(`internal/internal_workflow.go:1401` in the SDK), and `wait()` adds `removedCh`
+before `syncCh`. So with a removal and a sync both waiting, the removal is read
+first and the workflow ends without ever reaching the gate. A test built that way
+would pass with the doormat check deleted.
+
+The removal has to arrive *after* `wait()` has picked up a sync. The recorder
+gained a hook for that:
+
+```go
+	// onRegionCheck, when set, runs inside the stubbed CheckRegion before it
+	// answers. It lets a test make something happen WHILE the workflow is busy
+	// handling an amendment, such as a signal arriving part-way through.
+	onRegionCheck func()
+```
+
+called from inside the CheckRegion stub, just after it records the call.
+`TestLifecycleContinueAsNewEndsOnWaitingRemoval` uses it to drop the removal
+through the door mid-amendment:
+
+```go
+	rec.onRegionCheck = func() {
+		env.SignalWorkflowSkippingWorkflowTask(activities.SignalRemoved,
+			activities.RemovalInfo{Reason: "fire contained"})
+	}
+```
+
+That works because the test environment runs each activity in its own goroutine
+and queues its result as a callback once the stub returns; a signal posted from
+inside the stub joins the same queue ahead of it. The test asserts the workflow
+*finished* — NEW, UPDATED, CANCELLED — rather than returning a
+`ContinueAsNewError`. It also sets `SetContinueAsNewSuggested(true)` first:
+without it the gate's first question is no, and the removal would be handled
+whether or not the doormat check existed.
+
+| Waiting at the gate | What happens | Test |
+|---|---|---|
+| nothing | hand over | `TestLifecycleContinueAsNew` |
+| syncs, any number | each handled, one per pass, then hand over | `…HandlesWaitingSignalsFirst` |
+| a removal | CANCELLED — the workflow ends, no hand-over | `…EndsOnWaitingRemoval` |
+
+**Break it on purpose.** Make the doormat always look empty in `readyToContinue`:
+
+```go
+	waitingSyncs := 0    // BROKEN ON PURPOSE: was s.syncCh.Len()
+	waitingRemovals := 0 // BROKEN ON PURPOSE: was s.removedCh.Len()
+```
+
+Both tests fail, and each log shows the only trace production would ever have
+left behind:
+
+```
+WARN  Workflow has unhandled signals SignalNames [tfr-sync]
+WARN  Workflow has unhandled signals SignalNames [tfr-removed]
+```
+
+### The count
+
+Every hand-over test so far opened the gate with the server's hint, so the count
+had never been what opened it. `TestLifecycleContinueAsNewAfterSyncLimit` sends
+`continueAsNewAfterSyncs` unchanged syncs, five minutes apart, and nothing else.
+It uses the real constant — the test file is in the same package — so the test
+follows the limit if it ever changes.
+
+The interesting part is checking *exactly*. The first version of this test
+checked, a minute after the 499th sync, that the workflow was still running.
+**That check could never fail.** The test environment's main loop stops the
+moment the workflow ends:
+
+```go
+	for !env.shouldStopEventLoop() { // returns env.isWorkflowCompleted
+```
+
+so a callback scheduled for after an early hand-over is simply never run. You
+leave a note to check the oven at 6:01, but the house is locked up when the cook
+leaves at 5:55.
+
+The same fact gives a better check. Count each sync as it is sent; callbacks stop
+when the workflow ends, so the counter finishes as exactly the number it took:
+
+```go
+	delivered := 0
+
+	for i := 1; i <= continueAsNewAfterSyncs; i++ {
+		env.RegisterDelayedCallback(func() {
+			delivered++
+			env.SignalWorkflow(activities.SignalSync, unchanged)
+		}, time.Duration(i)*pollEvery)
+	}
+```
+
+and, after `ExecuteWorkflow` has returned:
+
+```go
+	// Exactly the limit: not one early, and not one late (a late hand-over
+	// never happens at all; the test environment times out instead).
+	if delivered != continueAsNewAfterSyncs {
+		t.Errorf("handed over after %d syncs, want exactly %d",
+			delivered, continueAsNewAfterSyncs)
+	}
+```
+
+Reading `delivered` there is safe: delayed callbacks run on the test's own
+goroutine, inside `ExecuteWorkflow`, so they have all finished by the time it
+returns.
+
+| The gate | Result |
+|---|---|
+| `>= continueAsNewAfterSyncs` | pass, `syncs_this_run 500` |
+| `>= continueAsNewAfterSyncs-1` | `handed over after 499 syncs, want exactly 500` |
+| `> continueAsNewAfterSyncs` | the 501st sync never comes; after 3 seconds the test environment stops with a `test timeout` panic |
+
+**In a workflow test, an assertion scheduled for later only runs if the workflow
+is still alive to reach it.** Check outcomes after `ExecuteWorkflow` returns
+wherever you can.
+
+500 syncs make a long log, so filter it:
+
+```
+go test ./internal/workflows/ -run TestLifecycleContinueAsNewAfterSyncLimit -v -count=1 \
+  | grep -E "continuing as new|--- (PASS|FAIL)|lifecycle_test.go"
+```
+
+### Time travel: the replayer
+
+Every test so far starts a workflow from nothing and runs today's code. None of
+them asks the question a deploy asks of every running workflow: *would today's
+code agree with a history written by yesterday's?* That is Part 9's assistant
+with amnesia — today's checklist, last week's diary. The replayer is a rehearsal
+of the restart, in a test, with real diaries.
+
+It does not run activities: their results come from the history. No server, no
+Telegram, no FAA.
+
+#### Capturing histories
+
+A short live run like Part 11's, then `temporal workflow show` for the workflows
+worth keeping:
+
+```
+mkdir -p internal/workflows/testdata/replay
+
+temporal workflow show --workflow-id tfr-6_7165 --output json \
+  > internal/workflows/testdata/replay/active-with-end.json
+
+temporal workflow show --workflow-id tfr-6_8989 --output json \
+  > internal/workflows/testdata/replay/waiting-for-start.json
+
+temporal workflow show --workflow-id tfr-5_6914 --output json \
+  > internal/workflows/testdata/replay/no-end-time.json
+```
+
+| File | What it holds |
+|---|---|
+| `active-with-end.json` | the announcement, 3 syncs, the end timer cancelled and re-armed after each |
+| `waiting-for-start.json` | the same pattern with the *start* timer — the new start-wait, recorded on a real server |
+| `no-end-time.json` | the announcement and 3 syncs, no timers at all |
+
+Named for the kind of history, not the NOTAM: in a year the NOTAM number will
+mean nothing. Two rules:
+
+- **No temporary limit.** A history recorded with `continueAsNewAfterSyncs = 3`
+  contains a hand-over at sync 3. Replayed against the real code, the code would
+  carry on waiting there, and replay would fail. A history is evidence only about
+  the code that wrote it. A temporary `TargetState` is fine: it is read only
+  inside activities, and replay does not re-run activities.
+- **Scrub the hostname.** A history records the worker's identity
+  (`pid@hostname@`) and its sticky task queue (`hostname:uuid`).
+  `client.Options.Identity` can change the first, but the second always calls
+  `os.Hostname()` (`internal/internal_utils.go:168-170` in the SDK). In a public
+  repo, scrub every capture:
+
+  ```
+  sed -i 's/<your-hostname>/dev-worker/g' internal/workflows/testdata/replay/*.json
+  ```
+
+  Both fields are bookkeeping about *which* worker did the work, not *what* the
+  workflow did, so replay ignores them and scrubbing cannot break anything.
+
+#### The test
+
+`internal/workflows/replay_test.go`, a file of its own, because it tests
+something different: not what the workflow does, but whether today's code still
+agrees with what it did before.
+
+```go
+package workflows
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+
+	"github.com/chithihuynh/tfrNotification/internal/activities"
+)
+
+// Replay tests check today's workflow code against histories that real runs
+// wrote. Every other test starts a workflow from nothing; none of them asks
+// whether today's code would agree with a history written by yesterday's.
+// That is exactly the question a deploy asks of every workflow still running.
+//
+// Each file in testdata/replay is a history saved from the dev server with
+//
+//	temporal workflow show --workflow-id <id> --output json > testdata/replay/<name>.json
+//	sed -i 's/<your-hostname>/dev-worker/g' testdata/replay/<name>.json
+//
+// The second line matters because this repo is public: a history records the
+// worker's hostname, and the test below refuses any that still contain it.
+//
+// Activities are not run: their results come from the history. So this needs
+// no server, no Telegram and no FAA, and is safe to run anywhere.
+
+// replayDir is where saved histories live. Go ignores testdata directories
+// when building, so these are fixtures, not code.
+const replayDir = "testdata/replay"
+
+func TestReplayHistories(t *testing.T) {
+	// Step 1: find every saved history.
+	files, err := filepath.Glob(filepath.Join(replayDir, "*.json"))
+	if err != nil {
+		t.Fatalf("list %s: %v", replayDir, err)
+	}
+
+	// An empty folder would pass without checking anything.
+	if len(files) == 0 {
+		t.Fatalf("no histories in %s, so nothing would be checked", replayDir)
+	}
+
+	for _, file := range files {
+		name := strings.TrimSuffix(filepath.Base(file), ".json")
+
+		// Step 2: one subtest per history, so a failure names its file.
+		t.Run(name, func(t *testing.T) {
+			// Step 2b (public repo): a saved history records the worker's
+			// hostname, in its identity and its sticky task queue name.
+			// Refuse any that still contain this machine's, so one is never
+			// committed by accident. Replay ignores both fields, so scrubbing
+			// them is safe.
+			host, _ := os.Hostname()
+
+			data, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatalf("read %s: %v", file, err)
+			}
+
+			if host != "" && strings.Contains(string(data), host) {
+				t.Fatalf("%s still contains this machine's hostname %q. Scrub it:\n"+
+					"  sed -i 's/%s/dev-worker/g' %s", file, host, host, file)
+			}
+
+			// Step 3: a fresh replayer, with both workflows registered under
+			// the NAMES histories record. Replay matches on the name, exactly
+			// as a worker does. The poller is registered too, so a saved
+			// poller history would work without touching this test.
+			replayer := worker.NewWorkflowReplayer()
+
+			replayer.RegisterWorkflowWithOptions(TFRLifecycleWorkflow,
+				workflow.RegisterOptions{Name: activities.LifecycleWorkflowType})
+
+			replayer.RegisterWorkflowWithOptions(TFRPollerWorkflow,
+				workflow.RegisterOptions{Name: activities.PollerWorkflowType})
+
+			// Step 4: replay. Any difference between the commands today's
+			// code produces and the events in the file is an error. A nil
+			// logger means the SDK's default one.
+			if err := replayer.ReplayWorkflowHistoryFromJSONFile(nil, file); err != nil {
+				t.Errorf("today's code does not agree with the history in %s:\n%v",
+					file, err)
+			}
+		})
+	}
 }
 ```
 
-That asserts ordering *and* timing across five simulated days, in about a
-millisecond.
+- **The empty-folder check** stops a renamed or deleted directory from turning
+  this into a test that always passes.
+- **The hostname guard** makes a forgotten `sed` fail on the machine that made
+  the capture — before it can be committed. Anywhere else the hostname is
+  different and the check passes.
+- **Registration is by name.** Histories store `TFRLifecycleWorkflow` as a
+  string, which is why Part 8 treated the names as wire format: change the
+  registered name and every saved history, and every running workflow, stops
+  matching.
 
-### Testing "it stays open forever"
+#### What replay compares
 
-The wildfire workflow should never complete on its own. Asserting a negative is
-awkward — do not rely on a test timeout. Prove **liveness** instead: skip three
-weeks, then signal it. If it responds, it was alive.
+When the replayer matches the commands today's code produces against the events
+in a history, it compares (`internal/internal_task_handlers.go:1573-1610` in SDK
+v1.29.1):
+
+- **activities:** their position and their **type name** — not their input, not
+  their timeouts;
+- **timers:** their position only — **not their duration**.
+
+The diary records "sent a letter" and "set an alarm", not what the letter said or
+when the alarm was for.
+
+| A change to workflow code | Replay |
+|---|---|
+| add or remove a log line | ✅ passes — a log line is not a command |
+| change a message's text, or any activity's input | ✅ passes |
+| change a timer's duration | ✅ passes |
+| add, remove or reorder an activity or a timer | ❌ fails |
+| rename an activity's registered name | ❌ fails |
+
+**Passing replay does not mean a change is harmless.** It means running workflows
+will not get stuck on it. Whether the new behaviour is *right* is still what the
+other tests are for.
+
+Two experiments make the line visible. Add a log line before the announcement,
+`s.log.Info("about to announce", "notam_id", in.NotamID)`, and all three
+histories still pass. Add an activity there instead:
 
 ```go
-s.env.RegisterDelayedCallback(func() {
-    s.Equal(1, len(s.rec.all()), "should post nothing after its announcement")
-}, 14*24*time.Hour)
-
-s.env.RegisterDelayedCallback(func() {
-    s.env.SignalWorkflow(activities.SignalRemoved, activities.RemovedSignal{Reason: "gone"})
-}, 21*24*time.Hour)
-
-s.env.ExecuteWorkflow(...)
-s.True(s.env.IsWorkflowCompleted())   // completed only because of the day-21 signal
+	// BROKEN ON PURPOSE: a new activity before the announcement.
+	if _, err := s.stillInRegion(s.snapshot.TFR); err != nil {
+		return err
+	}
 ```
 
-### Tests worth writing
+and all three fail, roughly: *history event is ActivityTaskScheduled …
+PostMessage, replay command is ScheduleActivityTask … CheckRegion.* The diary
+says a letter was sent first; today's checklist says to check the map first. That
+is the error a deploy would have produced for every running lifecycle workflow —
+caught on your laptop instead.
 
-- new → active → ended, asserting order and simulated times
-- already-active TFR: announced, but **no** separate ACTIVE message
-- three identical polls: one announcement, no updates
-- removal before the start: "cancelled", never "active"
-- removal after the end: "ended", not "cancelled"
-- a modification: update posted as a reply to the root
-- a resumed workflow with `postedSteps` pre-populated: no re-announcement
-- a postponed start: does not go active at the original time
+What replay cannot tell you is how to ship such a change safely. That is
+versioning, in `TODO.md` under "Concepts to revisit", and this test is where that
+exercise starts: save a history written by the old code into `testdata/replay`,
+and watch it fail.
 
-Every one of those corresponds to a bug that is easy to write.
+### Check your work
+
+1. `TestLifecyclePostponedStart` fails on the old start-wait — check out the
+   commit that added it — and passes on the new one.
+2. After the fix the log reads `waiting for the TFR to start` before kickoff and
+   `waiting for the TFR to end` after it.
+3. Make the doormat look empty: both doormat tests fail, and the log shows
+   `Workflow has unhandled signals`.
+4. Change the gate to `>= continueAsNewAfterSyncs-1`: the count test reports
+   `handed over after 499 syncs, want exactly 500`. If it passes, an assertion has
+   been scheduled for after the workflow ends again.
+5. `TestReplayHistories` passes; it fails for an activity added before the
+   announcement, but not for a log line.
+6. No file in `testdata/replay` contains your machine's hostname — the replay
+   test refuses one that does.
+7. `go test ./... -count=1` is green, with 21 top-level workflow tests.
 
 ---
 

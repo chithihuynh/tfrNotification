@@ -216,7 +216,7 @@ looking them up.
   On the in-memory dev server the answer was "terminate the old lifecycle
   runs". In production that would re-announce every tracked TFR. Temporal's
   real tool is `workflow.GetVersion`
-  ([`workflow/workflow.go:468`](/home/chi/go/pkg/mod/go.temporal.io/sdk@v1.29.1/workflow/workflow.go#L468)).
+  (`workflow/workflow.go:468` in SDK v1.29.1).
   It records a marker in history, so old runs replay down the old path and new
   runs take the new one.
 
@@ -226,11 +226,11 @@ looking them up.
      (`git stash` or a branch), send it more syncs than the limit (lower
      `continueAsNewAfterSyncs` temporarily), then start the new worker and watch
      the workflow task fail in `temporal workflow show`.
-  2. Catch the same failure in a test: save that history with
-     `temporal workflow show --output json` and replay it against the new code
-     with `worker.NewWorkflowReplayer`
-     ([`worker/worker.go:259`](/home/chi/go/pkg/mod/go.temporal.io/sdk@v1.29.1/worker/worker.go#L259)).
-     Overlaps with Part 12.
+  2. Catch the same failure in a test. `TestReplayHistories` (Part 12) already
+     replays every file in `internal/workflows/testdata/replay`, so this is just
+     Part 12's capture steps — `temporal workflow show --output json`, then the
+     hostname `sed` — for the old-code history. Drop it in, run the test, and
+     watch that one subtest fail.
   3. Wrap the gate in `track()` with `GetVersion` and check that the replay
      test now passes.
 
@@ -241,7 +241,7 @@ looking them up.
     changed?
   - Why does the failure leave the workflow stuck rather than failed? (Look at
     `WorkerOptions.WorkflowPanicPolicy` and its default,
-    [`internal/worker.go:273`](/home/chi/go/pkg/mod/go.temporal.io/sdk@v1.29.1/internal/worker.go#L273).)
+    `internal/worker.go:273` in SDK v1.29.1.)
   - An old run pinned to the old path never continues. What happens to it
     eventually, and does that bring back the problem Part 11 solved?
   - Could you gate on `workflow.GetInfo(ctx).WorkflowStartTime` against a
